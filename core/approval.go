@@ -223,12 +223,17 @@ var (
 	// ErrEffectFailed: the effect ran and reported failure. Reconcile with the
 	// target, then retry under a new key if it should happen.
 	ErrEffectFailed = errors.New("flow: effect failed")
+	// ErrNotPerformed: returned (wrapped) by Effect.Execute when it is certain
+	// the effect did not happen (refused before anything was sent). The
+	// approval stays approved and the effect may be attempted again.
+	ErrNotPerformed = errors.New("flow: effect not performed")
 	// ErrInFlight: the effect is executing right now in this process.
 	ErrInFlight = errors.New("flow: effect in flight")
 	// ErrOutcomeUnknown: the effect was started but no outcome was recorded
 	// before the process stopped. It may or may not have happened: reconcile
 	// with the target and record what happened with Resolve. The gate will not
-	// start it again.
+	// start it again. Effect.Execute returns it (wrapped) when it cannot tell
+	// whether the effect happened; a cancelled context counts as unknown too.
 	ErrOutcomeUnknown    = errors.New("flow: effect outcome unknown")
 	ErrLedgerCorrupt     = errors.New("flow: approval ledger corrupt")
 	ErrLedgerLocked      = errors.New("flow: approval ledger is open in another process")
@@ -236,6 +241,7 @@ var (
 	// ErrGateBroken: a ledger write or sync failed; the gate refuses all work
 	// until reopened, so memory never runs ahead of disk.
 	ErrGateBroken = errors.New("flow: approval gate unusable after ledger write failure")
+	ErrGateClosed = errors.New("flow: approval gate closed")
 )
 
 // PendingError is returned by Authorize when the effect is waiting for a human.
@@ -369,6 +375,7 @@ type ledgerRecord struct {
 	Approver *Principal `json:"approver,omitempty"`
 	Approved bool       `json:"approved,omitempty"`
 	OK       bool       `json:"ok,omitempty"`
+	Retry    bool       `json:"retry,omitempty"` // outcome: certainly not performed
 	Receipt  string     `json:"receipt,omitempty"`
 	Reason   string     `json:"reason,omitempty"`
 	UseBy    time.Time  `json:"use_by,omitzero"`
@@ -509,6 +516,13 @@ func (g *Gate) apply(r ledgerRecord) error {
 		if a == nil || a.State != StateExecuting {
 			return errors.New("outcome for an effect that is not executing")
 		}
+		if r.Retry {
+			if r.OK {
+				return errors.New("outcome both done and not performed")
+			}
+			a.State = StateApproved
+			break
+		}
 		if r.OK {
 			if _, err := decodeCanonical(r.Receipt); err != nil {
 				return fmt.Errorf("receipt: %v", err)
@@ -568,7 +582,16 @@ func mayDecide(b Binding, approver Principal) error {
 	return nil
 }
 
+// clock is the gate's time, in UTC, truncated to whole seconds: every time the
+// gate records (expiry, use-by, decision) survives a round trip through a
+// client whose time type keeps only milliseconds, so a UI that echoes an
+// Approval back is never refused as stale. Expiry follows the wall clock.
+func (g *Gate) clock() time.Time { return g.now().UTC().Truncate(time.Second) }
+
 func (g *Gate) usable() error {
+	if errors.Is(g.broken, ErrGateClosed) {
+		return ErrGateClosed
+	}
 	if g.broken != nil {
 		return fmt.Errorf("%w: %v", ErrGateBroken, g.broken)
 	}
@@ -579,6 +602,10 @@ func (g *Gate) usable() error {
 func (g *Gate) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if errors.Is(g.broken, ErrGateClosed) {
+		return nil
+	}
+	g.broken = ErrGateClosed
 	return g.f.Close()
 }
 
@@ -614,7 +641,7 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 		Target: req.Target, ParamsDigest: digest, PolicyVersion: g.policyVersion,
 	}
 	id := approvalID(b.Tenant, req.Key)
-	now := g.now().UTC()
+	now := g.clock()
 	if a := g.approvals[id]; a != nil {
 		if a.Key != req.Key || !a.Binding.sameEffect(b) {
 			return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrBindingMismatch, id)
@@ -662,10 +689,16 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 	return ApprovedEffect{}, &PendingError{Approval: g.approvals[id].clone()}
 }
 
-// Complete records the outcome of an effect this gate released. effectErr ==
-// nil means it succeeded with receipt — its result as plain JSON values, which
-// later re-runs receive instead of executing again; otherwise the error's
-// message is kept as the failure.
+// Complete records the outcome of an effect this gate released:
+//
+//   - effectErr == nil: it succeeded with receipt — its result as plain JSON
+//     values, which later re-runs receive instead of executing again;
+//   - wraps ErrNotPerformed: it certainly did not happen; it stays approved and
+//     may be attempted again;
+//   - wraps ErrOutcomeUnknown, context.Canceled or context.DeadlineExceeded: it
+//     may or may not have happened; nothing is recorded and it waits for a
+//     human to reconcile and Resolve it;
+//   - any other error: it failed; the message is kept and it never runs again.
 func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 	if ae.gate != g {
 		return fmt.Errorf("%w: effect was not released by this gate", ErrApprovalInvalid)
@@ -675,7 +708,30 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 	if !g.inFlight[ae.id] {
 		return fmt.Errorf("%w: %s is not in flight", ErrApprovalInvalid, ae.id)
 	}
+	switch {
+	case errors.Is(effectErr, ErrNotPerformed):
+		if err := g.usable(); err != nil {
+			return err
+		}
+		if err := g.append(ledgerRecord{Op: "outcome", ID: ae.id, Retry: true, At: g.clock()}); err != nil {
+			return err
+		}
+		delete(g.inFlight, ae.id)
+		return nil
+	case errors.Is(effectErr, ErrOutcomeUnknown), errors.Is(effectErr, context.Canceled), errors.Is(effectErr, context.DeadlineExceeded):
+		delete(g.inFlight, ae.id)
+		return nil
+	}
 	return g.record(ae.id, receipt, effectErr)
+}
+
+// abandon releases an in-flight effect without an outcome (its executor
+// panicked): it becomes of unknown outcome, for a human to reconcile and
+// Resolve, instead of staying in flight until the process restarts.
+func (g *Gate) abandon(ae ApprovedEffect) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.inFlight, ae.id)
 }
 
 // Resolve records, after reconciling with the target, what happened to an
@@ -701,7 +757,7 @@ func (g *Gate) record(id string, receipt any, effectErr error) error {
 	if err := g.usable(); err != nil {
 		return err
 	}
-	r := ledgerRecord{Op: "outcome", ID: id, OK: effectErr == nil, At: g.now().UTC()}
+	r := ledgerRecord{Op: "outcome", ID: id, OK: effectErr == nil, At: g.clock()}
 	var badReceipt error
 	if effectErr == nil {
 		canon, err := canonicalJSON(receipt)
@@ -774,7 +830,7 @@ func (g *Gate) decide(shown Approval, approver Principal, approved bool, reason 
 	if !shown.Binding.equal(a.Binding) || shown.Params != a.Params {
 		return fmt.Errorf("%w: %s", ErrApprovalStale, a.ID)
 	}
-	now := g.now().UTC()
+	now := g.clock()
 	if !now.Before(a.Binding.ExpiresAt) {
 		return fmt.Errorf("%w: %s at %s", ErrApprovalExpired, a.ID, a.Binding.ExpiresAt.Format(time.RFC3339))
 	}
@@ -797,6 +853,28 @@ func (g *Gate) Get(tenant, id string) (Approval, bool) {
 	return a.clone(), true
 }
 
+// List returns copies of the approvals in tenant that are in any of states,
+// sorted by ID — e.g. StateExecuting after a restart lists the effects of
+// unknown outcome that need reconciling and Resolve.
+func (g *Gate) List(tenant string, states ...ApprovalState) []Approval {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []Approval
+	for _, a := range g.approvals {
+		if a.Binding.Tenant != tenant {
+			continue
+		}
+		for _, st := range states {
+			if a.State == st && !(st == StateExecuting && g.inFlight[a.ID]) {
+				out = append(out, a.clone())
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
 // Pending lists the approvals a human can decide now in one tenant: pending,
 // unexpired and bound to the policy in force, soonest expiry first. This is
 // what a restarted runner shows to recover interrupted work. Approvals that
@@ -804,7 +882,7 @@ func (g *Gate) Get(tenant, id string) (Approval, bool) {
 func (g *Gate) Pending(tenant string) []Approval {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := g.now()
+	now := g.clock()
 	var out []Approval
 	for _, a := range g.approvals {
 		if a.State == StatePending && a.Binding.Tenant == tenant &&

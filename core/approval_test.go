@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -717,5 +718,156 @@ func TestScheduler_EffectKeysDoNotCollide(t *testing.T) {
 	}
 	if len(ids) != 4 {
 		t.Fatalf("%d distinct approvals for 4 distinct effects", len(ids))
+	}
+}
+
+// --- round 3: recovery and usability ---
+
+// flakyPayment's Execute returns err for its first call, then succeeds; a
+// panicking one panics.
+type flakyPayment struct {
+	sendPayment
+	first  error
+	panics bool
+}
+
+func (f flakyPayment) Execute(ctx context.Context, ae ApprovedEffect) (any, error) {
+	if f.panics {
+		*f.calls++
+		panic("driver bug")
+	}
+	if *f.calls == 0 && f.first != nil {
+		*f.calls++
+		return nil, f.first
+	}
+	return f.sendPayment.Execute(ctx, ae)
+}
+
+func flakyGraph(t *testing.T, f flakyPayment) *Graph {
+	t.Helper()
+	g := NewGraph()
+	must(t, g.Add(source{id: "a", v: "invoice 42"}))
+	must(t, g.AddEffect(f))
+	must(t, g.Wire(PortRef{"a", "out"}, PortRef{f.id, "in"}))
+	return g
+}
+
+func approvedRun(t *testing.T, gate *Gate, g *Graph) context.Context {
+	t.Helper()
+	ctx := runCtx("k")
+	_, err := New().WithGate(gate).Run(ctx, g, InProcess, nil)
+	must(t, gate.Approve(pending(t, err), owner, ""))
+	return ctx
+}
+
+func TestScheduler_NotPerformedStaysApprovedAndRetries(t *testing.T) {
+	calls := 0
+	f := flakyPayment{sendPayment: sendPayment{id: "pay", calls: &calls},
+		first: fmt.Errorf("%w: connection refused", ErrNotPerformed)}
+	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
+	ctx := approvedRun(t, gate, flakyGraph(t, f))
+	if _, err := New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil); !errors.Is(err, ErrNotPerformed) {
+		t.Fatalf("first attempt: want ErrNotPerformed, got %v", err)
+	}
+	out, err := New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil)
+	must(t, err)
+	if out["pay.receipt"] != text("paid 42 for invoice 42") || calls != 2 {
+		t.Fatalf("retry: out=%v calls=%d", out, calls)
+	}
+}
+
+func TestScheduler_CancelledBeforeExecuteIsNotPerformed(t *testing.T) {
+	calls := 0
+	pay := sendPayment{id: "pay", calls: &calls}
+	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
+	ctx := approvedRun(t, gate, paymentGraph(t, pay))
+	// The run is cancelled after the gate released the effect, before Execute.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := New().WithGate(gate).runEffect(cctx, "pay", pay, Inputs{"in": text("invoice 42")}); !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatalf("cancelled: err=%v calls=%d", err, calls)
+	}
+	_, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
+	must(t, err)
+	if calls != 1 {
+		t.Fatalf("calls=%d, want 1", calls)
+	}
+}
+
+func TestScheduler_UnknownOutcomeIsListedAndResolvable(t *testing.T) {
+	for name, first := range map[string]error{
+		"unknown":   fmt.Errorf("%w: socket closed after send", ErrOutcomeUnknown),
+		"cancelled": fmt.Errorf("bank call: %w", context.Canceled),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			f := flakyPayment{sendPayment: sendPayment{id: "pay", calls: &calls}, first: first}
+			gate := openTestGate(t, ledgerPath(t), "p1", newClock())
+			ctx := approvedRun(t, gate, flakyGraph(t, f))
+			New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil)
+			if _, err := New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil); !errors.Is(err, ErrOutcomeUnknown) || calls != 1 {
+				t.Fatalf("re-run: err=%v calls=%d", err, calls)
+			}
+			stuck := gate.List("acme", StateExecuting)
+			if len(stuck) != 1 {
+				t.Fatalf("List(executing) = %d", len(stuck))
+			}
+			must(t, gate.Resolve("acme", stuck[0].ID, owner, map[string]any{"paid": 42, "memo": "invoice 42"}, nil))
+			out, err := New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil)
+			must(t, err)
+			if out["pay.receipt"] != text("paid 42 for invoice 42") || calls != 1 {
+				t.Fatalf("after resolve: out=%v calls=%d", out, calls)
+			}
+		})
+	}
+}
+
+func TestScheduler_PanicInExecuteBecomesUnknownNotStuck(t *testing.T) {
+	calls := 0
+	f := flakyPayment{sendPayment: sendPayment{id: "pay", calls: &calls}, panics: true}
+	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
+	ctx := approvedRun(t, gate, flakyGraph(t, f))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("panic swallowed")
+			}
+		}()
+		New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil)
+	}()
+	if _, err := New().WithGate(gate).Run(ctx, flakyGraph(t, f), InProcess, nil); !errors.Is(err, ErrOutcomeUnknown) || calls != 1 {
+		t.Fatalf("after panic: err=%v calls=%d", err, calls)
+	}
+	if len(gate.List("acme", StateExecuting)) != 1 {
+		t.Fatal("panicked effect not listed for reconciliation")
+	}
+}
+
+// A UI that parses expires_at into a millisecond-precision time and echoes the
+// approval back is not refused as stale, even with a nanosecond clock.
+func TestApproval_SurvivesMillisecondClientRoundTrip(t *testing.T) {
+	c := &clock{t: time.Date(2026, 3, 29, 0, 30, 0, 123456789, time.UTC)}
+	g := openTestGate(t, ledgerPath(t), "p1", c)
+	shown := pending(t, authErr(g.Authorize(payment(100))))
+	wire, _ := json.Marshal(shown)
+	var m map[string]any
+	must(t, json.Unmarshal(wire, &m))
+	b := m["binding"].(map[string]any)
+	exp, err := time.Parse(time.RFC3339Nano, b["expires_at"].(string))
+	must(t, err)
+	b["expires_at"] = exp.In(time.FixedZone("IST", 3600)).Format("2006-01-02T15:04:05.000Z07:00") // like JS Date, local zone
+	wire, _ = json.Marshal(m)
+	var echoed Approval
+	must(t, json.Unmarshal(wire, &echoed))
+	must(t, g.Approve(echoed, owner, ""))
+}
+
+func TestApproval_ClosedGateRefusesWork(t *testing.T) {
+	g, err := OpenGate(ledgerPath(t), "p1", time.Hour)
+	must(t, err)
+	must(t, g.Close())
+	must(t, g.Close())
+	if _, err := g.Authorize(payment(1)); !errors.Is(err, ErrGateClosed) {
+		t.Fatalf("after close: want ErrGateClosed, got %v", err)
 	}
 }

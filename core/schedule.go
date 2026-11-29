@@ -31,7 +31,8 @@ func New(backends ...Backend) *Scheduler {
 // idempotency key. It comes from the authenticated trigger (IAM token, local
 // identity, the schedule's service principal) and the pinned revision, never
 // from graph data. Key is stable across retries and duplicate deliveries of the
-// same trigger.
+// same trigger. A trigger pins its graph revision: a retry that runs a newer
+// revision is a different effect and asks for a new approval.
 type RunIdentity struct {
 	Graph string // graph revision ID
 	Key   string
@@ -83,7 +84,10 @@ func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in I
 	if err != nil {
 		return nil, err
 	}
-	receipt, runErr := e.Execute(ctx, approved)
+	if err := ctx.Err(); err != nil { // cancelled before anything was attempted
+		return nil, errors.Join(err, s.gate.Complete(approved, nil, fmt.Errorf("%w: %w", ErrNotPerformed, err)))
+	}
+	receipt, runErr := s.execute(ctx, e, approved)
 	if err := s.gate.Complete(approved, receipt, runErr); err != nil {
 		return nil, errors.Join(runErr, err)
 	}
@@ -99,6 +103,18 @@ func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in I
 		return nil, err
 	}
 	return e.Emit(recorded) // the same form a resumed run receives
+}
+
+// execute runs the effect; if it panics, the effect is released as of unknown
+// outcome (a human must reconcile and Resolve it) and the panic continues.
+func (s *Scheduler) execute(ctx context.Context, e Effect, ae ApprovedEffect) (receipt any, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.gate.abandon(ae)
+			panic(p)
+		}
+	}()
+	return e.Execute(ctx, ae)
 }
 
 // Run executes g in the given mode and returns the outputs of the graph's terminal
