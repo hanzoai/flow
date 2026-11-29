@@ -44,22 +44,14 @@ func payment(amount any) EffectRequest {
 
 func authErr(_ ApprovedEffect, err error) error { return err }
 
-// pendingID asserts err is a *PendingError and returns its approval ID.
-func pendingID(t *testing.T, err error) string {
+// pending asserts err is a *PendingError and returns the approval to show.
+func pending(t *testing.T, err error) Approval {
 	t.Helper()
 	var pe *PendingError
 	if !errors.As(err, &pe) {
 		t.Fatalf("want *PendingError, got %v", err)
 	}
-	return pe.Approval.ID
-}
-
-// approve requests the payment, has the owner approve it, and returns its ID.
-func approve(t *testing.T, g *Gate, req EffectRequest) string {
-	t.Helper()
-	id := pendingID(t, authErr(g.Authorize(req)))
-	must(t, g.Approve(id, owner, "ok"))
-	return id
+	return pe.Approval
 }
 
 func must(t *testing.T, err error) {
@@ -69,11 +61,36 @@ func must(t *testing.T, err error) {
 	}
 }
 
+// approve requests req, has the owner approve exactly what was shown, and
+// returns the approval.
+func approve(t *testing.T, g *Gate, req EffectRequest) Approval {
+	t.Helper()
+	a := pending(t, authErr(g.Authorize(req)))
+	must(t, g.Approve(a, owner, "ok"))
+	return a
+}
+
+// execute authorizes req (already approved) and completes it with receipt.
+func execute(t *testing.T, g *Gate, req EffectRequest, receipt any) {
+	t.Helper()
+	ae, err := g.Authorize(req)
+	must(t, err)
+	must(t, g.Complete(ae, receipt, nil))
+}
+
+func state(t *testing.T, g *Gate, id string) ApprovalState {
+	t.Helper()
+	a, ok := g.Get("acme", id)
+	if !ok {
+		t.Fatalf("no approval %s", id)
+	}
+	return a.State
+}
+
 func TestApproval_BindsEveryField(t *testing.T) {
 	c := newClock()
 	g := openTestGate(t, ledgerPath(t), "policy-7", c)
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
-	a, _ := g.Get(id)
+	a := pending(t, authErr(g.Authorize(payment(100))))
 	want := Binding{Operation: "payment.send", Tenant: "acme", Actor: "agent:assistant", ActorKind: KindModel,
 		Target: "iban:IE00BANK1", PolicyVersion: "policy-7", ExpiresAt: c.t.Add(time.Hour)}
 	_, want.ParamsDigest, _ = CanonicalParams(map[string]any{"currency": "EUR", "amount": 100})
@@ -87,30 +104,30 @@ func TestApproval_BindsEveryField(t *testing.T) {
 
 func TestApproval_ModelCannotApproveItsOwnAction(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
-	if err := g.Approve(id, agent, "looks fine"); !errors.Is(err, ErrApprovalForbidden) {
+	a := pending(t, authErr(g.Authorize(payment(100))))
+	if err := g.Approve(a, agent, "looks fine"); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("model self-approval: want ErrApprovalForbidden, got %v", err)
 	}
 	other := Principal{ID: "agent:reviewer", Tenant: "acme", Kind: KindModel}
-	if err := g.Approve(id, other, ""); !errors.Is(err, ErrApprovalForbidden) {
+	if err := g.Approve(a, other, ""); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("other model: want ErrApprovalForbidden, got %v", err)
 	}
-	if err := g.Deny(id, other, ""); !errors.Is(err, ErrApprovalForbidden) {
+	if err := g.Deny(a, other, ""); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("model deny: want ErrApprovalForbidden, got %v", err)
 	}
 	svc := Principal{ID: "svc:scheduler", Tenant: "acme", Kind: KindService}
-	if err := g.Approve(id, svc, ""); !errors.Is(err, ErrApprovalForbidden) {
+	if err := g.Approve(a, svc, ""); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("service approve: want ErrApprovalForbidden, got %v", err)
 	}
-	pendingID(t, authErr(g.Authorize(payment(100))))
+	pending(t, authErr(g.Authorize(payment(100))))
 }
 
 func TestApproval_ActorCannotApproveOwnActionEvenAsHuman(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
 	req := payment(100)
 	req.Actor = owner
-	id := pendingID(t, authErr(g.Authorize(req)))
-	if err := g.Approve(id, owner, ""); !errors.Is(err, ErrApprovalForbidden) {
+	a := pending(t, authErr(g.Authorize(req)))
+	if err := g.Approve(a, owner, ""); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("human self-approval: want ErrApprovalForbidden, got %v", err)
 	}
 }
@@ -118,12 +135,11 @@ func TestApproval_ActorCannotApproveOwnActionEvenAsHuman(t *testing.T) {
 func TestApproval_NonCanonicalIdentityRefused(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
 	req := payment(100)
-	req.Actor = Principal{ID: "user:james", Tenant: "acme", Kind: KindHuman}
-	id := pendingID(t, authErr(g.Authorize(req)))
-	// Aliases of the actor must not count as a different approver.
+	req.Actor = owner
+	a := pending(t, authErr(g.Authorize(req)))
 	for _, alias := range []string{"user:James", "user:james ", "user:ja​mes", ""} {
 		p := Principal{ID: alias, Tenant: "acme", Kind: KindHuman}
-		if err := g.Approve(id, p, ""); !errors.Is(err, ErrApprovalInvalid) {
+		if err := g.Approve(a, p, ""); !errors.Is(err, ErrApprovalInvalid) {
 			t.Fatalf("alias %q: want ErrApprovalInvalid, got %v", alias, err)
 		}
 	}
@@ -134,80 +150,94 @@ func TestApproval_NonCanonicalIdentityRefused(t *testing.T) {
 	}
 }
 
-func TestApproval_OtherTenantCannotApprove(t *testing.T) {
+func TestApproval_OtherTenantCannotApproveOrSee(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
+	a := pending(t, authErr(g.Authorize(payment(100))))
 	mallory := Principal{ID: "user:mallory", Tenant: "globex", Kind: KindHuman}
-	if err := g.Approve(id, mallory, ""); !errors.Is(err, ErrApprovalForbidden) {
+	if err := g.Approve(a, mallory, ""); !errors.Is(err, ErrApprovalForbidden) {
 		t.Fatalf("cross-tenant: want ErrApprovalForbidden, got %v", err)
 	}
 	if got := g.Pending("globex"); len(got) != 0 {
 		t.Fatalf("other tenant sees %d pending approvals", len(got))
 	}
+	if _, ok := g.Get("globex", a.ID); ok {
+		t.Fatal("other tenant can Get the approval")
+	}
+	if err := g.Resolve("globex", a.ID, mallory, nil, nil); !errors.Is(err, ErrApprovalUnknown) {
+		t.Fatalf("cross-tenant resolve: want ErrApprovalUnknown, got %v", err)
+	}
 }
 
 func TestApproval_ExecutesApprovedParamsExactlyOnce(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := approve(t, g, payment(100))
+	a := approve(t, g, payment(100))
 	ae, err := g.Authorize(payment(100))
 	must(t, err)
-	if ae.ApprovalID() != id || ae.Operation() != "payment.send" || ae.Target() != "iban:IE00BANK1" || ae.Approver() != owner {
+	if !ae.Valid() || ae.ApprovalID() != a.ID || ae.Operation() != "payment.send" || ae.Target() != "iban:IE00BANK1" || ae.Approver() != owner {
 		t.Fatalf("approved effect = %+v", ae)
 	}
 	if p := ae.Params().(map[string]any); p["amount"] != json.Number("100") || p["currency"] != "EUR" {
 		t.Fatalf("params = %#v", p)
 	}
-	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("while executing: want ErrOutcomeUnknown, got %v", err)
+	// A concurrent duplicate while it runs is told it is in flight, not unknown.
+	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrInFlight) {
+		t.Fatalf("while executing: want ErrInFlight, got %v", err)
 	}
-	must(t, g.Complete(id, nil))
-	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrAlreadyExecuted) {
-		t.Fatalf("after done: want ErrAlreadyExecuted, got %v", err)
+	must(t, g.Complete(ae, map[string]any{"bank_ref": "TX-1"}, nil))
+	_, err = g.Authorize(payment(100))
+	var done *ExecutedError
+	if !errors.As(err, &done) || !errors.Is(err, ErrAlreadyExecuted) || done.Receipt.(map[string]any)["bank_ref"] != "TX-1" {
+		t.Fatalf("after done: want *ExecutedError with receipt, got %v", err)
 	}
-	if err := g.Approve(id, owner, "again"); !errors.Is(err, ErrApprovalDecided) {
+	if err := g.Complete(ae, nil, nil); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("second Complete: want ErrApprovalInvalid, got %v", err)
+	}
+	if err := g.Complete(ApprovedEffect{id: a.ID}, nil, nil); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("forged ApprovedEffect: want ErrApprovalInvalid, got %v", err)
+	}
+	if err := g.Approve(a, owner, "again"); !errors.Is(err, ErrApprovalDecided) {
 		t.Fatalf("re-approve: want ErrApprovalDecided, got %v", err)
 	}
 }
 
-// Review finding 1: one key, one effect — drifted params, operation or target
-// under a used key never earn a second approval.
+// One key, one effect: drifted params, operation, target or actor under a
+// used key never earn a second approval.
 func TestApproval_KeyReuseForDifferentEffectFails(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := approve(t, g, payment(100))
-	_, err := g.Authorize(payment(100))
-	must(t, err)
-	must(t, g.Complete(id, nil))
-	for name, req := range map[string]EffectRequest{
-		"params":    payment(10000),
-		"float":     payment(100.5),
-		"target":    func() EffectRequest { r := payment(100); r.Target = "iban:xx99evil"; return r }(),
-		"operation": func() EffectRequest { r := payment(100); r.Operation = "payment.refund"; return r }(),
+	approve(t, g, payment(100))
+	execute(t, g, payment(100), "ok")
+	for name, mut := range map[string]func(*EffectRequest){
+		"params":    func(r *EffectRequest) { r.Params = map[string]any{"amount": 10000, "currency": "EUR"} },
+		"float":     func(r *EffectRequest) { r.Params = map[string]any{"amount": 100.5, "currency": "EUR"} },
+		"target":    func(r *EffectRequest) { r.Target = "iban:xx99evil" },
+		"operation": func(r *EffectRequest) { r.Operation = "payment.refund" },
+		"actor":     func(r *EffectRequest) { r.Actor.ID = "agent:assistant-v2" },
+		"kind":      func(r *EffectRequest) { r.Actor.Kind = KindService },
 	} {
-		if _, err := g.Authorize(req); !errors.Is(err, ErrBindingMismatch) {
+		r := payment(100)
+		mut(&r)
+		if _, err := g.Authorize(r); !errors.Is(err, ErrBindingMismatch) {
 			t.Fatalf("%s drift: want ErrBindingMismatch, got %v", name, err)
 		}
 	}
 	// Drift while still pending is refused too, and the pending one is untouched.
 	req := payment(1)
 	req.Key = "run-2/pay"
-	id2 := pendingID(t, authErr(g.Authorize(req)))
+	a := pending(t, authErr(g.Authorize(req)))
 	req.Params = map[string]any{"amount": 2, "currency": "EUR"}
 	if _, err := g.Authorize(req); !errors.Is(err, ErrBindingMismatch) {
 		t.Fatalf("pending drift: want ErrBindingMismatch, got %v", err)
 	}
-	if a, _ := g.Get(id2); a.State != StatePending || a.Params != `{"amount":1,"currency":"EUR"}` {
-		t.Fatalf("pending approval changed: %+v", a)
+	if b, _ := g.Get("acme", a.ID); b.State != StatePending || b.Params != `{"amount":1,"currency":"EUR"}` {
+		t.Fatalf("pending approval changed: %+v", b)
 	}
 }
 
-// Review finding 1: a policy bump after execution does not reopen the key.
 func TestApproval_PolicyBumpNeverRepeatsExecutedEffect(t *testing.T) {
 	path, c := ledgerPath(t), newClock()
 	g := openTestGate(t, path, "p1", c)
-	id := approve(t, g, payment(100))
-	_, err := g.Authorize(payment(100))
-	must(t, err)
-	must(t, g.Complete(id, nil))
+	approve(t, g, payment(100))
+	execute(t, g, payment(100), "ok")
 	g.Close()
 	g = openTestGate(t, path, "p2", c)
 	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrAlreadyExecuted) {
@@ -218,7 +248,7 @@ func TestApproval_PolicyBumpNeverRepeatsExecutedEffect(t *testing.T) {
 func TestApproval_PolicyChangeNeedsFreshDecision(t *testing.T) {
 	path, c := ledgerPath(t), newClock()
 	g := openTestGate(t, path, "p1", c)
-	pend := pendingID(t, authErr(g.Authorize(payment(100))))
+	pend := pending(t, authErr(g.Authorize(payment(100))))
 	req := payment(5)
 	req.Key = "run-1/other"
 	appr := approve(t, g, req)
@@ -232,43 +262,60 @@ func TestApproval_PolicyChangeNeedsFreshDecision(t *testing.T) {
 		t.Fatalf("stale-policy approvals listed as pending: %d", len(got))
 	}
 	// The old-policy grant does not authorize; the same approval returns to pending.
-	if again := pendingID(t, authErr(g.Authorize(req))); again != appr {
-		t.Fatalf("re-request id %s, want %s", again, appr)
+	again := pending(t, authErr(g.Authorize(req)))
+	if again.ID != appr.ID || again.Binding.PolicyVersion != "p2" {
+		t.Fatalf("re-request %+v", again)
 	}
-	if a, _ := g.Get(appr); a.Binding.PolicyVersion != "p2" || a.State != StatePending {
-		t.Fatalf("after policy change: %+v", a)
-	}
-	must(t, g.Approve(appr, owner, "still fine"))
+	must(t, g.Approve(again, owner, "still fine"))
 	_, err := g.Authorize(req)
 	must(t, err)
+}
+
+// A decision names the binding the human saw: if the trigger re-requested it
+// (new policy or expiry) in the meantime, the stale click is refused.
+func TestApproval_DecisionOnStaleBindingRefused(t *testing.T) {
+	path, c := ledgerPath(t), newClock()
+	g := openTestGate(t, path, "p1", c)
+	shown := pending(t, authErr(g.Authorize(payment(100))))
+	c.t = c.t.Add(time.Hour)
+	current := pending(t, authErr(g.Authorize(payment(100)))) // lapsed: re-requested
+	if err := g.Approve(shown, owner, ""); !errors.Is(err, ErrApprovalStale) {
+		t.Fatalf("stale shown approval: want ErrApprovalStale, got %v", err)
+	}
+	tampered := current
+	tampered.Params = `{"amount":1,"currency":"EUR"}`
+	if err := g.Approve(tampered, owner, ""); !errors.Is(err, ErrApprovalStale) {
+		t.Fatalf("tampered params: want ErrApprovalStale, got %v", err)
+	}
+	must(t, g.Approve(current, owner, ""))
 }
 
 func TestApproval_ExpiryRequiresFreshDecision(t *testing.T) {
 	c := newClock()
 	g := openTestGate(t, ledgerPath(t), "p1", c)
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
+	a := pending(t, authErr(g.Authorize(payment(100))))
 	c.t = c.t.Add(time.Hour)
-	if err := g.Approve(id, owner, ""); !errors.Is(err, ErrApprovalExpired) {
+	if err := g.Approve(a, owner, ""); !errors.Is(err, ErrApprovalExpired) {
 		t.Fatalf("approve at expiry: want ErrApprovalExpired, got %v", err)
 	}
-	pendingID(t, authErr(g.Authorize(payment(100)))) // re-requested with a new expiry
+	a = pending(t, authErr(g.Authorize(payment(100)))) // re-requested with a new expiry
 	c.t = c.t.Add(59 * time.Minute)
-	must(t, g.Approve(id, owner, "")) // the use window runs from the decision
+	must(t, g.Approve(a, owner, "")) // the use window runs from the decision
 	c.t = c.t.Add(59 * time.Minute)
-	if a, _ := g.Get(id); a.State != StateApproved || !a.UseBy.Equal(c.t.Add(time.Minute)) {
-		t.Fatalf("approved state %+v", a)
+	if b, _ := g.Get("acme", a.ID); b.State != StateApproved || !b.UseBy.Equal(c.t.Add(time.Minute)) {
+		t.Fatalf("approved state %+v", b)
 	}
 	c.t = c.t.Add(time.Minute)
-	pendingID(t, authErr(g.Authorize(payment(100)))) // unused grant lapsed
-	if a, _ := g.Get(id); a.State != StatePending {
-		t.Fatalf("lapsed grant state %s, want pending", a.State)
+	pending(t, authErr(g.Authorize(payment(100)))) // unused grant lapsed
+	if s := state(t, g, a.ID); s != StatePending {
+		t.Fatalf("lapsed grant state %s, want pending", s)
 	}
 }
 
 func TestApproval_DeniedNeverRuns(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
-	must(t, g.Deny(id, owner, "not this supplier"))
+	a := pending(t, authErr(g.Authorize(payment(100))))
+	must(t, g.Deny(a, owner, "not this supplier"))
 	for i := 0; i < 2; i++ {
 		if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrApprovalDenied) {
 			t.Fatalf("after deny: want ErrApprovalDenied, got %v", err)
@@ -278,29 +325,40 @@ func TestApproval_DeniedNeverRuns(t *testing.T) {
 
 func TestApproval_FailedEffectIsNotRetriedUnderSameKey(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := approve(t, g, payment(100))
-	_, err := g.Authorize(payment(100))
+	approve(t, g, payment(100))
+	ae, err := g.Authorize(payment(100))
 	must(t, err)
-	must(t, g.Complete(id, errors.New("bank timeout")))
+	must(t, g.Complete(ae, nil, errors.New("bank timeout")))
 	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrEffectFailed) || !strings.Contains(err.Error(), "bank timeout") {
 		t.Fatalf("after failure: want ErrEffectFailed, got %v", err)
 	}
-	if err := g.Complete(id, nil); !errors.Is(err, ErrApprovalInvalid) {
-		t.Fatalf("second outcome: want ErrApprovalInvalid, got %v", err)
+}
+
+func TestApproval_UnrecordableReceiptIsRecordedAsFailed(t *testing.T) {
+	g := openTestGate(t, ledgerPath(t), "p1", newClock())
+	approve(t, g, payment(100))
+	ae, err := g.Authorize(payment(100))
+	must(t, err)
+	if err := g.Complete(ae, struct{ X int }{1}, nil); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("bad receipt: want ErrApprovalInvalid, got %v", err)
+	}
+	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrEffectFailed) || !strings.Contains(err.Error(), "reconcile") {
+		t.Fatalf("after bad receipt: want ErrEffectFailed, got %v", err)
 	}
 }
 
 func TestApproval_SurvivesRestart(t *testing.T) {
 	path, c := ledgerPath(t), newClock()
 	g := openTestGate(t, path, "p1", c)
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
+	a := pending(t, authErr(g.Authorize(payment(100))))
 	g.Close() // restart while pending
 
 	g = openTestGate(t, path, "p1", c)
-	if p := g.Pending("acme"); len(p) != 1 || p[0].ID != id {
-		t.Fatalf("recovered pending = %+v, want %s", p, id)
+	p := g.Pending("acme")
+	if len(p) != 1 || p[0].ID != a.ID {
+		t.Fatalf("recovered pending = %+v, want %s", p, a.ID)
 	}
-	must(t, g.Approve(id, owner, ""))
+	must(t, g.Approve(p[0], owner, ""))
 	g.Close() // restart between approval and execution
 
 	g = openTestGate(t, path, "p1", c)
@@ -312,16 +370,19 @@ func TestApproval_SurvivesRestart(t *testing.T) {
 	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("after crash mid-effect: want ErrOutcomeUnknown, got %v", err)
 	}
-	must(t, g.Complete(id, nil)) // reconciled: the payment did go through
+	if err := g.Resolve("acme", a.ID, agent, nil, nil); !errors.Is(err, ErrApprovalForbidden) {
+		t.Fatalf("model resolve: want ErrApprovalForbidden, got %v", err)
+	}
+	must(t, g.Resolve("acme", a.ID, owner, map[string]any{"bank_ref": "TX-9"}, nil)) // reconciled: it went through
 	g.Close()
 
 	g = openTestGate(t, path, "p1", c)
-	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrAlreadyExecuted) {
-		t.Fatalf("after restart: want ErrAlreadyExecuted, got %v", err)
+	var done *ExecutedError
+	if _, err := g.Authorize(payment(100)); !errors.As(err, &done) || done.Receipt.(map[string]any)["bank_ref"] != "TX-9" {
+		t.Fatalf("after restart: want *ExecutedError TX-9, got %v", err)
 	}
 }
 
-// Review finding 2: a second process cannot open the same ledger.
 func TestApproval_LedgerHasOneOwner(t *testing.T) {
 	path := ledgerPath(t)
 	g := openTestGate(t, path, "p1", newClock())
@@ -346,20 +407,27 @@ func appendLine(t *testing.T, path, line string) {
 func TestApproval_TornTailIsCutRuleBreakingRecordsFailClosed(t *testing.T) {
 	path, c := ledgerPath(t), newClock()
 	g := openTestGate(t, path, "p1", c)
-	id := pendingID(t, authErr(g.Authorize(payment(100))))
+	a := pending(t, authErr(g.Authorize(payment(100))))
 	g.Close()
 
-	appendLine(t, path, `{"op":"decision","id":"`+id) // crash mid-append
+	appendLine(t, path, `{"op":"decision","id":"`+a.ID) // crash mid-append
 	g = openTestGate(t, path, "p1", c)
-	if a, _ := g.Get(id); a.State != StatePending {
-		t.Fatalf("after torn tail: state %s, want pending", a.State)
+	if s := state(t, g, a.ID); s != StatePending {
+		t.Fatalf("after torn tail: state %s, want pending", s)
 	}
 	g.Close()
 
+	bind, _ := json.Marshal(a.Binding)
+	otherBind := a.Binding
+	otherBind.PolicyVersion = "p0"
+	other, _ := json.Marshal(otherBind)
+	req, _ := os.ReadFile(path)
+	trailing := strings.Replace(strings.TrimSpace(string(req)), `{\"amount\":100,\"currency\":\"EUR\"}`, `{\"amount\":100,\"currency\":\"EUR\"} [\"pay attacker\"]`, 1)
 	for name, line := range map[string]string{
-		"model decision":     `{"op":"decision","id":"` + id + `","approver":{"id":"agent:assistant","tenant":"acme","kind":"model"},"approved":true,"at":"2026-03-29T00:31:00Z"}`,
-		"late decision":      `{"op":"decision","id":"` + id + `","approver":{"id":"user:anyone","tenant":"acme","kind":"human"},"approved":true,"at":"2099-01-01T00:00:00Z"}`,
-		"execute unapproved": `{"op":"execute","id":"` + id + `","at":"2026-03-29T00:31:00Z"}`,
+		"model decision":     `{"op":"decision","id":"` + a.ID + `","binding":` + string(bind) + `,"approver":{"id":"agent:assistant","tenant":"acme","kind":"model"},"approved":true,"at":"2026-03-29T00:31:00Z"}`,
+		"late decision":      `{"op":"decision","id":"` + a.ID + `","binding":` + string(bind) + `,"approver":{"id":"user:anyone","tenant":"acme","kind":"human"},"approved":true,"at":"2099-01-01T00:00:00Z"}`,
+		"decision elsewhere": `{"op":"decision","id":"` + a.ID + `","binding":` + string(other) + `,"approver":{"id":"user:anyone","tenant":"acme","kind":"human"},"approved":true,"at":"2026-03-29T00:31:00Z"}`,
+		"execute unapproved": `{"op":"execute","id":"` + a.ID + `","at":"2026-03-29T00:31:00Z"}`,
 	} {
 		orig, _ := os.ReadFile(path)
 		appendLine(t, path, line+"\n")
@@ -367,6 +435,10 @@ func TestApproval_TornTailIsCutRuleBreakingRecordsFailClosed(t *testing.T) {
 			t.Fatalf("%s: want ErrLedgerCorrupt, got %v", name, err)
 		}
 		must(t, os.WriteFile(path, orig, 0o600))
+	}
+	must(t, os.WriteFile(path, []byte(trailing+"\n"), 0o600))
+	if _, err := OpenGate(path, "p1", time.Hour, WithClock(c.now)); !errors.Is(err, ErrLedgerCorrupt) {
+		t.Fatalf("params with trailing data: want ErrLedgerCorrupt, got %v", err)
 	}
 }
 
@@ -393,38 +465,33 @@ func (f *failingFile) Sync() error {
 	return f.ledgerFile.Sync()
 }
 
-// Review finding 4: a failed write is cut and the gate stops; the ledger
-// still opens with everything that was durable.
 func TestApproval_WriteOrSyncFailureStopsGateKeepsLedger(t *testing.T) {
 	for _, mode := range []string{"write", "sync"} {
 		t.Run(mode, func(t *testing.T) {
 			path, c := ledgerPath(t), newClock()
 			g := openTestGate(t, path, "p1", c)
-			id := pendingID(t, authErr(g.Authorize(payment(100))))
-			ff := &failingFile{ledgerFile: g.f, failWrite: mode == "write", failSync: mode == "sync"}
-			g.f = ff
-			if err := g.Approve(id, owner, ""); !errors.Is(err, ErrGateBroken) {
+			a := pending(t, authErr(g.Authorize(payment(100))))
+			g.f = &failingFile{ledgerFile: g.f, failWrite: mode == "write", failSync: mode == "sync"}
+			if err := g.Approve(a, owner, ""); !errors.Is(err, ErrGateBroken) {
 				t.Fatalf("failed append: want ErrGateBroken, got %v", err)
 			}
-			if a, _ := g.Get(id); a.State != StatePending {
-				t.Fatalf("memory ran ahead of disk: %s", a.State)
+			if s := state(t, g, a.ID); s != StatePending {
+				t.Fatalf("memory ran ahead of disk: %s", s)
 			}
 			if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrGateBroken) {
 				t.Fatalf("after failure: want ErrGateBroken, got %v", err)
 			}
 			g.Close()
 			g = openTestGate(t, path, "p1", c)
-			a, _ := g.Get(id)
+			s := state(t, g, a.ID)
 			// A failed write leaves nothing; a failed sync may still have landed.
-			if (mode == "write" && a.State != StatePending) || (mode == "sync" && a.State != StateApproved && a.State != StatePending) {
-				t.Fatalf("%s: reopened state %s", mode, a.State)
+			if (mode == "write" && s != StatePending) || (mode == "sync" && s != StateApproved && s != StatePending) {
+				t.Fatalf("%s: reopened state %s", mode, s)
 			}
 		})
 	}
 }
 
-// Review findings 3 and 7: params that would escape the digest, and oversized
-// fields, are refused before anything is journaled.
 func TestApproval_RejectsUnbindableInput(t *testing.T) {
 	type hidden struct {
 		Amount int
@@ -447,29 +514,43 @@ func TestApproval_RejectsUnbindableInput(t *testing.T) {
 	if _, err := g.Authorize(r); !errors.Is(err, ErrApprovalInvalid) {
 		t.Fatalf("huge target: want ErrApprovalInvalid, got %v", err)
 	}
-	r = payment(strings.Repeat("9", maxParamsLen))
+	r = payment(strings.Repeat("9", maxJSONLen))
 	if _, err := g.Authorize(r); !errors.Is(err, ErrApprovalInvalid) {
 		t.Fatalf("huge params: want ErrApprovalInvalid, got %v", err)
 	}
 }
 
+func TestApproval_CompleteOnlyAcceptsOwnRelease(t *testing.T) {
+	g1 := openTestGate(t, ledgerPath(t), "p1", newClock())
+	g2 := openTestGate(t, ledgerPath(t), "p1", newClock())
+	approve(t, g1, payment(100))
+	approve(t, g2, payment(100))
+	ae1, err := g1.Authorize(payment(100))
+	must(t, err)
+	_, err = g2.Authorize(payment(100)) // same id, in flight in g2 too
+	must(t, err)
+	if err := g2.Complete(ae1, "ok", nil); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("other gate's release: want ErrApprovalInvalid, got %v", err)
+	}
+}
+
 func TestApproval_GetReturnsCopy(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
-	id := approve(t, g, payment(100))
-	a, _ := g.Get(id)
-	a.Approver.ID = "agent:assistant"
-	if b, _ := g.Get(id); b.Approver.ID != owner.ID {
+	a := approve(t, g, payment(100))
+	b, _ := g.Get("acme", a.ID)
+	b.Approver.ID = "agent:assistant"
+	if c, _ := g.Get("acme", a.ID); c.Approver.ID != owner.ID {
 		t.Fatal("Get leaked internal approver")
 	}
 }
 
 func TestCanonicalParams(t *testing.T) {
-	c1, a, _ := CanonicalParams(map[string]any{"b": 1, "a": []any{"x", 2.5}})
-	_, b, _ := CanonicalParams(map[string]any{"a": []any{"x", 2.5}, "b": 1})
-	if a != b || !strings.HasPrefix(a, "sha256:") || string(c1) != `{"a":["x",2.5],"b":1}` {
+	c1, a, _ := CanonicalParams(map[string]any{"b": 1, "a": []any{"x<&>", 2.5}})
+	_, b, _ := CanonicalParams(map[string]any{"a": []any{"x<&>", 2.5}, "b": 1})
+	if a != b || !strings.HasPrefix(a, "sha256:") || string(c1) != `{"a":["x<&>",2.5],"b":1}` {
 		t.Fatalf("canonical: %s %s %s", c1, a, b)
 	}
-	if _, c, _ := CanonicalParams(map[string]any{"a": []any{"x", 2.5}, "b": 2}); a == c {
+	if _, c, _ := CanonicalParams(map[string]any{"a": []any{"x<&>", 2.5}, "b": 2}); a == c {
 		t.Fatal("different params, same digest")
 	}
 }
@@ -491,50 +572,87 @@ func (s sendPayment) Spec(in Inputs) (EffectSpec, error) {
 	return EffectSpec{Operation: "payment.send", Target: "iban:IE00BANK1",
 		Params: map[string]any{"memo": string(in["in"].(text)), "amount": 42}}, nil
 }
-func (s sendPayment) Execute(_ context.Context, ae ApprovedEffect) (Outputs, error) {
+func (s sendPayment) Execute(_ context.Context, ae ApprovedEffect) (any, error) {
 	*s.calls++
 	if s.fail != nil {
 		return nil, s.fail
 	}
 	p := ae.Params().(map[string]any)
-	return Outputs{"receipt": text("paid " + p["amount"].(json.Number).String() + " for " + p["memo"].(string))}, nil
+	return map[string]any{"paid": p["amount"], "memo": p["memo"], "approver": ae.Approver().ID}, nil
+}
+func (s sendPayment) Emit(receipt any) (Outputs, error) {
+	r := receipt.(map[string]any)
+	return Outputs{"receipt": text("paid " + r["paid"].(json.Number).String() + " for " + r["memo"].(string))}, nil
 }
 
-func paymentGraph(t *testing.T, pay sendPayment) *Graph {
+func paymentGraph(t *testing.T, pays ...sendPayment) *Graph {
 	t.Helper()
 	g := NewGraph()
 	must(t, g.Add(source{id: "a", v: "invoice 42"}))
-	must(t, g.AddEffect(pay))
-	must(t, g.Wire(PortRef{"a", "out"}, PortRef{pay.id, "in"}))
+	from := PortRef{"a", "out"}
+	for _, pay := range pays {
+		must(t, g.AddEffect(pay))
+		must(t, g.Wire(from, PortRef{pay.id, "in"}))
+		from = PortRef{pay.id, "receipt"}
+	}
 	return g
+}
+
+func runCtx(key string) context.Context {
+	return WithRunIdentity(context.Background(), RunIdentity{Graph: "flow-1@rev3", Key: key, Actor: agent})
 }
 
 func TestScheduler_EffectWaitsForHumanThenRunsOnce(t *testing.T) {
 	path, c := ledgerPath(t), newClock()
 	calls := 0
 	pay := sendPayment{id: "pay", calls: &calls}
-	ctx := WithRunIdentity(context.Background(), RunIdentity{Key: "trigger-2026-03-29T01:00Z", Actor: agent})
+	ctx := runCtx("trigger-2026-03-29T01:00Z")
 
 	gate := openTestGate(t, path, "p1", c)
 	_, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
-	id := pendingID(t, err)
+	shown := pending(t, err)
 	if calls != 0 {
 		t.Fatalf("effect ran %d times before approval", calls)
 	}
 	gate.Close() // the runner restarts while waiting for the human
 
 	gate = openTestGate(t, path, "p1", c)
-	must(t, gate.Approve(id, owner, "pay it"))
+	must(t, gate.Approve(shown, owner, "pay it"))
 	out, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
 	must(t, err)
 	if got := out["pay.receipt"]; got != text("paid 42 for invoice 42") || calls != 1 {
 		t.Fatalf("out=%v calls=%d", out, calls)
 	}
-	if a, _ := gate.Get(id); a.State != StateDone {
-		t.Fatalf("state %s, want done", a.State)
+	// The same trigger delivered again: no second payment, same outputs.
+	again, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
+	must(t, err)
+	if again["pay.receipt"] != out["pay.receipt"] || calls != 1 {
+		t.Fatalf("duplicate trigger: out=%v calls=%d", again, calls)
 	}
-	if _, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrAlreadyExecuted) || calls != 1 {
-		t.Fatalf("duplicate trigger: err=%v calls=%d", err, calls)
+}
+
+// Review round 2, blocker: a graph with two effects resumes past the first
+// once it has executed, instead of dead-ending on it.
+func TestScheduler_MultiEffectGraphResumes(t *testing.T) {
+	path, c := ledgerPath(t), newClock()
+	calls1, calls2 := 0, 0
+	g := func() *Graph {
+		return paymentGraph(t, sendPayment{id: "pay1", calls: &calls1}, sendPayment{id: "pay2", calls: &calls2})
+	}
+	ctx := runCtx("k")
+	gate := openTestGate(t, path, "p1", c)
+	_, err := New().WithGate(gate).Run(ctx, g(), InProcess, nil)
+	must(t, gate.Approve(pending(t, err), owner, ""))
+	_, err = New().WithGate(gate).Run(ctx, g(), InProcess, nil)
+	second := pending(t, err) // pay1 ran; pay2 waits
+	gate.Close()
+
+	gate = openTestGate(t, path, "p1", c)
+	must(t, gate.Approve(second, owner, ""))
+	out, err := New().WithGate(gate).Run(ctx, g(), InProcess, nil)
+	must(t, err)
+	if calls1 != 1 || calls2 != 1 || out["pay2.receipt"] != text("paid 42 for paid 42 for invoice 42") {
+		t.Fatalf("calls1=%d calls2=%d out=%v", calls1, calls2, out)
 	}
 }
 
@@ -542,9 +660,9 @@ func TestScheduler_EffectFailureIsJournaled(t *testing.T) {
 	calls := 0
 	pay := sendPayment{id: "pay", calls: &calls, fail: errors.New("card declined")}
 	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
-	ctx := WithRunIdentity(context.Background(), RunIdentity{Key: "k", Actor: agent})
+	ctx := runCtx("k")
 	_, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
-	must(t, gate.Approve(pendingID(t, err), owner, ""))
+	must(t, gate.Approve(pending(t, err), owner, ""))
 	if _, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil); err == nil || !strings.Contains(err.Error(), "card declined") {
 		t.Fatalf("want card declined, got %v", err)
 	}
@@ -557,9 +675,9 @@ func TestScheduler_DeniedEffectFailsRun(t *testing.T) {
 	calls := 0
 	pay := sendPayment{id: "pay", calls: &calls}
 	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
-	ctx := WithRunIdentity(context.Background(), RunIdentity{Key: "k", Actor: agent})
+	ctx := runCtx("k")
 	_, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil)
-	must(t, gate.Deny(pendingID(t, err), owner, "no"))
+	must(t, gate.Deny(pending(t, err), owner, "no"))
 	if _, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrApprovalDenied) || calls != 0 {
 		t.Fatalf("denied: err=%v calls=%d", err, calls)
 	}
@@ -568,28 +686,36 @@ func TestScheduler_DeniedEffectFailsRun(t *testing.T) {
 func TestScheduler_EffectWithoutGateOrIdentityFailsClosed(t *testing.T) {
 	calls := 0
 	pay := sendPayment{id: "pay", calls: &calls}
-	ctx := WithRunIdentity(context.Background(), RunIdentity{Key: "k", Actor: agent})
-	if _, err := New().Run(ctx, paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrUngatedEffect) {
+	if _, err := New().Run(runCtx("k"), paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrUngatedEffect) {
 		t.Fatalf("no gate: want ErrUngatedEffect, got %v", err)
 	}
 	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
-	if _, err := New().WithGate(gate).Run(context.Background(), paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrUngatedEffect) {
-		t.Fatalf("no identity: want ErrUngatedEffect, got %v", err)
+	for name, ctx := range map[string]context.Context{
+		"no identity": context.Background(),
+		"no graph":    WithRunIdentity(context.Background(), RunIdentity{Key: "k", Actor: agent}),
+	} {
+		if _, err := New().WithGate(gate).Run(ctx, paymentGraph(t, pay), InProcess, nil); !errors.Is(err, ErrUngatedEffect) {
+			t.Fatalf("%s: want ErrUngatedEffect, got %v", name, err)
+		}
 	}
 	if calls != 0 {
 		t.Fatalf("ungated effect ran %d times", calls)
 	}
 }
 
-// Review finding 10: run key and node ID cannot be spliced into another run's key.
-func TestScheduler_RunKeysDoNotCollide(t *testing.T) {
+// Run key, node ID and graph cannot be spliced into another effect's key.
+func TestScheduler_EffectKeysDoNotCollide(t *testing.T) {
 	calls := 0
 	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
-	runA := WithRunIdentity(context.Background(), RunIdentity{Key: "run-1/x", Actor: agent})
-	runB := WithRunIdentity(context.Background(), RunIdentity{Key: "run-1", Actor: agent})
-	_, errA := New().WithGate(gate).Run(runA, paymentGraph(t, sendPayment{id: "pay", calls: &calls}), InProcess, nil)
-	_, errB := New().WithGate(gate).Run(runB, paymentGraph(t, sendPayment{id: "x/pay", calls: &calls}), InProcess, nil)
-	if pendingID(t, errA) == pendingID(t, errB) {
-		t.Fatal("two runs share one approval")
+	ids := map[string]bool{}
+	for _, c := range []struct {
+		graph, key, node string
+	}{{"g", "run-1/x", "pay"}, {"g", "run-1", "x/pay"}, {"g2", "run-1", "pay"}, {"g", "run-1", "pay"}} {
+		ctx := WithRunIdentity(context.Background(), RunIdentity{Graph: c.graph, Key: c.key, Actor: agent})
+		_, err := New().WithGate(gate).Run(ctx, paymentGraph(t, sendPayment{id: c.node, calls: &calls}), InProcess, nil)
+		ids[pending(t, err).ID] = true
+	}
+	if len(ids) != 4 {
+		t.Fatalf("%d distinct approvals for 4 distinct effects", len(ids))
 	}
 }

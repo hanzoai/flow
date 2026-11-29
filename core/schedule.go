@@ -27,11 +27,13 @@ func New(backends ...Backend) *Scheduler {
 	return s
 }
 
-// RunIdentity is who a run acts as and its idempotency key. It comes from the
-// authenticated principal of the trigger (IAM token, local identity, the
-// schedule's service principal), never from graph data. Key is stable across
-// retries and duplicate deliveries of the same trigger.
+// RunIdentity is who a run acts as, which graph revision it runs and its
+// idempotency key. It comes from the authenticated trigger (IAM token, local
+// identity, the schedule's service principal) and the pinned revision, never
+// from graph data. Key is stable across retries and duplicate deliveries of the
+// same trigger.
 type RunIdentity struct {
+	Graph string // graph revision ID
 	Key   string
 	Actor Principal
 }
@@ -52,12 +54,18 @@ func (s *Scheduler) WithGate(g *Gate) *Scheduler {
 	return s
 }
 
-// runEffect authorizes one Effect through the gate, executes exactly what was
-// approved, and journals the outcome. The approval key is the run key and the
-// node ID, length-prefixed so no two (run, node) pairs share a key.
+// effectKey is the approval key of one Effect node in one run: graph revision,
+// run key and node ID, length-prefixed so no two triples share a key.
+func effectKey(graph, run, node string) string {
+	return fmt.Sprintf("%d:%s;%d:%s;%d:%s", len(graph), graph, len(run), run, len(node), node)
+}
+
+// runEffect authorizes one Effect through the gate and executes exactly what
+// was approved, journaling its receipt. An effect that already succeeded is
+// not executed again: its recorded receipt is emitted, so the graph resumes.
 func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in Inputs) (Outputs, error) {
 	id, ok := ctx.Value(runIdentityKey{}).(RunIdentity)
-	if s.gate == nil || !ok || id.Key == "" {
+	if s.gate == nil || !ok || id.Graph == "" || id.Key == "" {
 		return nil, ErrUngatedEffect
 	}
 	spec, err := e.Spec(in)
@@ -65,17 +73,32 @@ func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in I
 		return nil, err
 	}
 	approved, err := s.gate.Authorize(EffectRequest{
-		Key:       fmt.Sprintf("%d:%s/%s", len(id.Key), id.Key, nodeID),
+		Key:       effectKey(id.Graph, id.Key, nodeID),
 		Operation: spec.Operation, Target: spec.Target, Params: spec.Params, Actor: id.Actor,
 	})
+	var done *ExecutedError
+	if errors.As(err, &done) {
+		return e.Emit(done.Receipt)
+	}
 	if err != nil {
 		return nil, err
 	}
-	out, runErr := e.Execute(ctx, approved)
-	if err := s.gate.Complete(approved.ApprovalID(), runErr); err != nil {
+	receipt, runErr := e.Execute(ctx, approved)
+	if err := s.gate.Complete(approved, receipt, runErr); err != nil {
 		return nil, errors.Join(runErr, err)
 	}
-	return out, runErr
+	if runErr != nil {
+		return nil, runErr
+	}
+	canon, err := canonicalJSON(receipt)
+	if err != nil {
+		return nil, err
+	}
+	recorded, err := decodeCanonical(string(canon))
+	if err != nil {
+		return nil, err
+	}
+	return e.Emit(recorded) // the same form a resumed run receives
 }
 
 // Run executes g in the given mode and returns the outputs of the graph's terminal

@@ -18,26 +18,34 @@ import (
 
 // An approval is the human decision that lets ONE external side effect happen.
 //
-// The effect is identified by (tenant, actor, idempotency key). The first
-// request under that identity fixes its binding — operation, target and the
+// The effect is identified by (tenant, idempotency key). The first request
+// under that identity fixes its binding — operation, actor, target and the
 // exact canonical parameters — and the policy version and expiry it is decided
-// under. A later request under the same identity with a different operation,
-// target or parameters fails (ErrBindingMismatch): one key, one effect. The
-// effect executes at most once per identity, ever, across retries, duplicate
-// triggers, restarts and policy changes; what executes is exactly the
-// canonical parameters the human saw, decoded back from the digested bytes.
+// under. A later request under the same identity with a different actor,
+// operation, target or parameters fails (ErrBindingMismatch): one key, one
+// effect. The effect executes at most once per identity, ever, across retries,
+// duplicate triggers, restarts and policy changes; what executes is exactly the
+// canonical parameters the human saw. Its receipt is journaled, so a re-run
+// gets the recorded result instead of executing again and the graph resumes.
 //
 // Only a human principal decides, never the actor that would perform the
 // effect, and only within the actor's tenant: a model can neither approve nor
-// deny any approval, its own or another's.
+// deny any approval, its own or another's. A decision names the exact binding
+// the human was shown (Approve takes the Approval from Pending), so it cannot
+// land on a binding that was re-requested under another policy or expiry.
 //
-// The ledger is an append-only, fsynced JSON-lines journal on local disk,
-// exclusively locked by the one Gate that owns it, and replayed on open — so
-// pending, approved and executed state survives crash and restart with no
-// hosted scheduler. Every record is re-checked against the transition rules on
-// replay, so a record that breaks a rule (a model's decision, a decision after
-// expiry, a second execution) fails the open. The ledger is not signed: anyone
-// who can write the file (mode 0600, the runner's own account) is trusted.
+// The ledger is an append-only, fsynced JSON-lines journal on a local
+// filesystem, exclusively locked by the one Gate that owns it on one host, and
+// replayed on open — so pending, approved and executed state survives crash
+// and restart with no hosted scheduler. Every record is re-checked against the
+// transition rules on replay, so a record that breaks a rule (a model's
+// decision, a decision after expiry, a second execution) fails the open. The
+// ledger is not signed: whoever can write the file (mode 0600, the runner's
+// own account) is trusted.
+//
+// The gate governs Effect nodes run by the Scheduler. In-process code can
+// always perform side effects some other way; components with side effects
+// must be declared as Effects to be governed.
 
 // PrincipalKind says what kind of identity acts. Only KindHuman may decide an
 // approval; the kind is asserted by the caller's authenticated principal (IAM
@@ -64,9 +72,9 @@ type Principal struct {
 }
 
 const (
-	maxIdentLen  = 256     // principal ID, tenant
-	maxFieldLen  = 1024    // key, operation, target, reason
-	maxParamsLen = 1 << 20 // canonical params
+	maxIdentLen = 256     // principal ID, tenant
+	maxFieldLen = 1024    // key, operation, target, reason
+	maxJSONLen  = 1 << 20 // canonical params, receipt
 )
 
 func canonicalIdent(s string) bool {
@@ -115,6 +123,10 @@ func (b Binding) sameEffect(o Binding) bool {
 		b.ActorKind == o.ActorKind && b.Target == o.Target && b.ParamsDigest == o.ParamsDigest
 }
 
+func (b Binding) equal(o Binding) bool {
+	return b.sameEffect(o) && b.PolicyVersion == o.PolicyVersion && b.ExpiresAt.Equal(o.ExpiresAt)
+}
+
 // ApprovalState is the lifecycle of one approval:
 //
 //	pending -> approved -> executing -> done | failed
@@ -122,7 +134,7 @@ func (b Binding) sameEffect(o Binding) bool {
 //
 // pending and approved return to pending (a fresh decision) when the approval
 // lapses or the policy version changes. denied, done and failed are terminal;
-// executing is terminal for the gate until the effect reports its outcome.
+// executing stays until the effect reports its outcome.
 type ApprovalState string
 
 const (
@@ -145,6 +157,7 @@ type Approval struct {
 	Reason    string        `json:"reason,omitempty"`
 	DecidedAt time.Time     `json:"decided_at,omitzero"`
 	UseBy     time.Time     `json:"use_by,omitzero"` // an approval must start executing before this
+	Receipt   string        `json:"receipt,omitempty"`
 	Outcome   string        `json:"outcome,omitempty"`
 }
 
@@ -159,8 +172,9 @@ func (a *Approval) clone() Approval {
 
 // EffectRequest asks the gate to let one effect run now.
 type EffectRequest struct {
-	// Key is the idempotency key of this effect: the same trigger retried, or
-	// delivered twice, carries the same key and so resolves to the same approval.
+	// Key is the idempotency key of this effect within the actor's tenant: the
+	// same trigger retried, or delivered twice, carries the same key and so
+	// resolves to the same approval.
 	Key       string
 	Operation string
 	Target    string
@@ -172,9 +186,10 @@ type EffectRequest struct {
 }
 
 // ApprovedEffect is what an Effect executes: the operation, target and
-// parameters a human approved, decoded from the digested canonical bytes (numbers
-// are json.Number). Only the gate constructs one.
+// parameters a human approved, decoded from the digested canonical bytes
+// (numbers are json.Number). Only a Gate issues a valid one.
 type ApprovedEffect struct {
+	gate                  *Gate
 	id, operation, target string
 	params                any
 	approver              Principal
@@ -186,6 +201,9 @@ func (a ApprovedEffect) Target() string      { return a.target }
 func (a ApprovedEffect) Params() any         { return a.params }
 func (a ApprovedEffect) Approver() Principal { return a.approver }
 
+// Valid reports whether a Gate issued this ApprovedEffect.
+func (a ApprovedEffect) Valid() bool { return a.gate != nil }
+
 var (
 	ErrApprovalInvalid   = errors.New("flow: invalid approval")
 	ErrApprovalUnknown   = errors.New("flow: unknown approval")
@@ -194,19 +212,27 @@ var (
 	ErrApprovalExpired   = errors.New("flow: approval expired")
 	ErrApprovalDecided   = errors.New("flow: approval already decided")
 	ErrPolicyChanged     = errors.New("flow: approval policy version is not current")
+	// ErrApprovalStale: the decision names a binding that is no longer the one
+	// pending (it was re-requested). Show the human the current one.
+	ErrApprovalStale = errors.New("flow: approval changed since it was shown")
 	// ErrBindingMismatch: the key was already used for a different effect.
 	ErrBindingMismatch = errors.New("flow: idempotency key reused for a different effect")
-	// ErrAlreadyExecuted: the effect ran and reported success. Never again.
+	// ErrAlreadyExecuted: the effect ran and succeeded; it never runs again.
+	// The error is an *ExecutedError carrying the recorded receipt.
 	ErrAlreadyExecuted = errors.New("flow: effect already executed")
 	// ErrEffectFailed: the effect ran and reported failure. Reconcile with the
 	// target, then retry under a new key if it should happen.
 	ErrEffectFailed = errors.New("flow: effect failed")
-	// ErrOutcomeUnknown: the effect was started but never reported an outcome
-	// (crash mid-effect). It may or may not have happened: reconcile with the
-	// target. The gate will not start it again.
-	ErrOutcomeUnknown = errors.New("flow: effect outcome unknown")
-	ErrLedgerCorrupt  = errors.New("flow: approval ledger corrupt")
-	ErrLedgerLocked   = errors.New("flow: approval ledger is open in another process")
+	// ErrInFlight: the effect is executing right now in this process.
+	ErrInFlight = errors.New("flow: effect in flight")
+	// ErrOutcomeUnknown: the effect was started but no outcome was recorded
+	// before the process stopped. It may or may not have happened: reconcile
+	// with the target and record what happened with Resolve. The gate will not
+	// start it again.
+	ErrOutcomeUnknown    = errors.New("flow: effect outcome unknown")
+	ErrLedgerCorrupt     = errors.New("flow: approval ledger corrupt")
+	ErrLedgerLocked      = errors.New("flow: approval ledger is open in another process")
+	ErrLedgerUnsupported = errors.New("flow: approval ledger needs an exclusive file lock this platform does not provide")
 	// ErrGateBroken: a ledger write or sync failed; the gate refuses all work
 	// until reopened, so memory never runs ahead of disk.
 	ErrGateBroken = errors.New("flow: approval gate unusable after ledger write failure")
@@ -214,12 +240,22 @@ var (
 
 // PendingError is returned by Authorize when the effect is waiting for a human.
 // A run that gets it stops before the effect; re-running with the same key
-// after approval continues.
+// after the decision continues from there.
 type PendingError struct{ Approval Approval }
 
 func (e *PendingError) Error() string {
 	return fmt.Sprintf("flow: approval %s pending for %s on %s", e.Approval.ID, e.Approval.Binding.Operation, e.Approval.Binding.Target)
 }
+
+// ExecutedError is returned by Authorize for an effect that already succeeded.
+// Receipt is its recorded result, decoded (numbers are json.Number).
+type ExecutedError struct {
+	ID      string
+	Receipt any
+}
+
+func (e *ExecutedError) Error() string { return fmt.Sprintf("%v: %s", ErrAlreadyExecuted, e.ID) }
+func (e *ExecutedError) Unwrap() error { return ErrAlreadyExecuted }
 
 // checkJSON accepts only plain JSON values with valid UTF-8 — no structs, whose
 // unexported, `json:"-"` or omitempty fields would escape the digest, and no
@@ -258,39 +294,66 @@ func checkJSON(v any, depth int) error {
 	}
 }
 
-// CanonicalParams returns the canonical JSON of params and its SHA-256 digest.
-// Canonical means encoding/json's output for plain JSON values: object keys
-// sorted, no insignificant whitespace, numbers as encoding/json formats the Go
-// value (json.Number verbatim). Another runtime must produce the same bytes to
-// get the same digest; the digest binds bytes, not numeric meaning (1 ≠ 1.0).
-func CanonicalParams(params any) (canon []byte, digest string, err error) {
-	if err := checkJSON(params, 0); err != nil {
-		return nil, "", fmt.Errorf("%w: params: %v", ErrApprovalInvalid, err)
+// canonicalJSON encodes plain JSON values canonically: object keys sorted by
+// byte order, no insignificant whitespace, no HTML escaping, numbers as
+// encoding/json formats the Go value (json.Number verbatim), and U+2028/U+2029
+// escaped as  / . Another runtime must produce the same bytes to get
+// the same digest; the digest binds bytes, not numeric meaning (1 ≠ 1.0).
+func canonicalJSON(v any) ([]byte, error) {
+	if err := checkJSON(v, 0); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrApprovalInvalid, err)
 	}
-	canon, err = json.Marshal(params)
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: params: %v", ErrApprovalInvalid, err)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrApprovalInvalid, err)
 	}
-	if len(canon) > maxParamsLen {
-		return nil, "", fmt.Errorf("%w: params exceed %d bytes", ErrApprovalInvalid, maxParamsLen)
+	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(out) > maxJSONLen {
+		return nil, fmt.Errorf("%w: JSON exceeds %d bytes", ErrApprovalInvalid, maxJSONLen)
 	}
-	sum := sha256.Sum256(canon)
-	return canon, "sha256:" + hex.EncodeToString(sum[:]), nil
+	return out, nil
 }
 
-func decodeParams(canon string) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader([]byte(canon)))
+func digestOf(canon []byte) string {
+	sum := sha256.Sum256(canon)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// CanonicalParams returns the canonical JSON of params and its SHA-256 digest.
+func CanonicalParams(params any) (canon []byte, digest string, err error) {
+	canon, err = canonicalJSON(params)
+	if err != nil {
+		return nil, "", err
+	}
+	return canon, digestOf(canon), nil
+}
+
+// decodeCanonical decodes s, rejecting anything — trailing data included —
+// that is not exactly the canonical encoding of the value it decodes to.
+func decodeCanonical(s string) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader([]byte(s)))
 	dec.UseNumber()
 	var v any
-	err := dec.Decode(&v)
-	return v, err
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	canon, err := canonicalJSON(v)
+	if err != nil {
+		return nil, err
+	}
+	if string(canon) != s {
+		return nil, errors.New("JSON is not canonical")
+	}
+	return v, nil
 }
 
-// approvalID is the full SHA-256 of the effect's identity: tenant, actor and
-// key, length-prefixed so field boundaries are unambiguous.
-func approvalID(tenant, actor, key string) string {
+// approvalID is the full SHA-256 of the effect's identity: tenant and key,
+// length-prefixed so field boundaries are unambiguous.
+func approvalID(tenant, key string) string {
 	h := sha256.New()
-	for _, f := range []string{tenant, actor, key} {
+	for _, f := range []string{tenant, key} {
 		fmt.Fprintf(h, "%d:%s;", len(f), f)
 	}
 	return "apr_" + hex.EncodeToString(h.Sum(nil))
@@ -306,6 +369,7 @@ type ledgerRecord struct {
 	Approver *Principal `json:"approver,omitempty"`
 	Approved bool       `json:"approved,omitempty"`
 	OK       bool       `json:"ok,omitempty"`
+	Receipt  string     `json:"receipt,omitempty"`
 	Reason   string     `json:"reason,omitempty"`
 	UseBy    time.Time  `json:"use_by,omitzero"`
 	At       time.Time  `json:"at"`
@@ -329,6 +393,7 @@ type Gate struct {
 	size          int64
 	broken        error
 	approvals     map[string]*Approval
+	inFlight      map[string]bool // executing in this process, not yet reported
 	policyVersion string
 	ttl           time.Duration
 	now           func() time.Time
@@ -352,7 +417,8 @@ func OpenGate(path, policyVersion string, ttl time.Duration, opts ...GateOption)
 	if err != nil {
 		return nil, err
 	}
-	g := &Gate{f: f, approvals: map[string]*Approval{}, policyVersion: policyVersion, ttl: ttl, now: time.Now}
+	g := &Gate{f: f, approvals: map[string]*Approval{}, inFlight: map[string]bool{},
+		policyVersion: policyVersion, ttl: ttl, now: time.Now}
 	for _, o := range opts {
 		o(g)
 	}
@@ -376,7 +442,7 @@ func (g *Gate) replay() error {
 		}
 	}
 	sc := bufio.NewScanner(bytes.NewReader(complete))
-	sc.Buffer(make([]byte, 64*1024), 4*maxParamsLen)
+	sc.Buffer(make([]byte, 64*1024), 8*maxJSONLen)
 	for n := 1; sc.Scan(); n++ {
 		var r ledgerRecord
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
@@ -401,11 +467,11 @@ func (g *Gate) apply(r ledgerRecord) error {
 	switch r.Op {
 	case "request":
 		b := r.Binding
-		if b == nil || approvalID(b.Tenant, b.Actor, r.Key) != r.ID {
+		if b == nil || approvalID(b.Tenant, r.Key) != r.ID {
 			return errors.New("request record does not match its id")
 		}
-		if _, digest, err := CanonicalParams(mustDecode(r.Params)); err != nil || digest != b.ParamsDigest {
-			return errors.New("request params do not match their digest")
+		if _, err := decodeCanonical(r.Params); err != nil || digestOf([]byte(r.Params)) != b.ParamsDigest {
+			return errors.New("request params are not the canonical bytes of their digest")
 		}
 		if a != nil {
 			if a.State != StatePending && a.State != StateApproved {
@@ -417,8 +483,11 @@ func (g *Gate) apply(r ledgerRecord) error {
 		}
 		g.approvals[r.ID] = &Approval{ID: r.ID, Key: r.Key, Binding: *b, Params: r.Params, State: StatePending}
 	case "decision":
-		if a == nil || a.State != StatePending || r.Approver == nil {
+		if a == nil || a.State != StatePending || r.Approver == nil || r.Binding == nil {
 			return errors.New("decision on non-pending approval")
+		}
+		if !r.Binding.equal(a.Binding) {
+			return errors.New("decision names a binding that is not the pending one")
 		}
 		if err := mayDecide(a.Binding, *r.Approver); err != nil {
 			return err
@@ -440,22 +509,18 @@ func (g *Gate) apply(r ledgerRecord) error {
 		if a == nil || a.State != StateExecuting {
 			return errors.New("outcome for an effect that is not executing")
 		}
-		a.State, a.Outcome = StateFailed, r.Reason
 		if r.OK {
-			a.State = StateDone
+			if _, err := decodeCanonical(r.Receipt); err != nil {
+				return fmt.Errorf("receipt: %v", err)
+			}
+			a.State, a.Receipt = StateDone, r.Receipt
+		} else {
+			a.State, a.Outcome = StateFailed, r.Reason
 		}
 	default:
 		return fmt.Errorf("unknown op %q", r.Op)
 	}
 	return nil
-}
-
-func mustDecode(canon string) any {
-	v, err := decodeParams(canon)
-	if err != nil {
-		return func() {} // rejected by CanonicalParams
-	}
-	return v
 }
 
 // append writes one record, fsyncs it, then applies it. A record takes effect
@@ -520,11 +585,12 @@ func (g *Gate) Close() error {
 // Authorize lets the described effect run now, or says why not. On success
 // the effect is journaled as executing and the caller MUST run exactly the
 // returned ApprovedEffect, then report with Complete. Otherwise it returns a
-// *PendingError (a human must decide; the request is journaled),
-// ErrApprovalDenied, ErrBindingMismatch, ErrAlreadyExecuted, ErrEffectFailed,
-// ErrOutcomeUnknown or a validation error. An approval that lapsed, or was made
-// under a policy version no longer in force, goes back to pending for a fresh
-// human decision on the same effect.
+// *PendingError (a human must decide; the request is journaled), an
+// *ExecutedError with the recorded receipt, ErrApprovalDenied,
+// ErrBindingMismatch, ErrEffectFailed, ErrInFlight, ErrOutcomeUnknown or a
+// validation error. An approval that lapsed, or was made under a policy
+// version no longer in force, goes back to pending for a fresh human decision
+// on the same effect.
 func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 	for _, f := range [][2]string{{"key", req.Key}, {"operation", req.Operation}, {"target", req.Target}} {
 		if err := validField(f[0], f[1]); err != nil {
@@ -547,7 +613,7 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 		Operation: req.Operation, Tenant: req.Actor.Tenant, Actor: req.Actor.ID, ActorKind: req.Actor.Kind,
 		Target: req.Target, ParamsDigest: digest, PolicyVersion: g.policyVersion,
 	}
-	id := approvalID(b.Tenant, b.Actor, req.Key)
+	id := approvalID(b.Tenant, req.Key)
 	now := g.now().UTC()
 	if a := g.approvals[id]; a != nil {
 		if a.Key != req.Key || !a.Binding.sameEffect(b) {
@@ -558,21 +624,30 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 		case StateDenied:
 			return ApprovedEffect{}, fmt.Errorf("%w: %s by %s: %s", ErrApprovalDenied, id, a.Approver.ID, a.Reason)
 		case StateDone:
-			return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrAlreadyExecuted, id)
+			receipt, err := decodeCanonical(a.Receipt)
+			if err != nil {
+				return ApprovedEffect{}, err
+			}
+			return ApprovedEffect{}, &ExecutedError{ID: id, Receipt: receipt}
 		case StateFailed:
 			return ApprovedEffect{}, fmt.Errorf("%w: %s: %s", ErrEffectFailed, id, a.Outcome)
 		case StateExecuting:
+			if g.inFlight[id] {
+				return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrInFlight, id)
+			}
 			return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrOutcomeUnknown, id)
 		case StateApproved:
 			if current && now.Before(a.UseBy) {
-				if err := g.append(ledgerRecord{Op: "execute", ID: id, At: now}); err != nil {
-					return ApprovedEffect{}, err
-				}
-				params, err := decodeParams(a.Params)
+				params, err := decodeCanonical(a.Params)
 				if err != nil {
 					return ApprovedEffect{}, err
 				}
-				return ApprovedEffect{id: id, operation: a.Binding.Operation, target: a.Binding.Target, params: params, approver: *a.Approver}, nil
+				if err := g.append(ledgerRecord{Op: "execute", ID: id, At: now}); err != nil {
+					return ApprovedEffect{}, err
+				}
+				g.inFlight[id] = true
+				return ApprovedEffect{gate: g, id: id, operation: a.Binding.Operation, target: a.Binding.Target,
+					params: params, approver: *a.Approver}, nil
 			}
 		case StatePending:
 			if current && now.Before(a.Binding.ExpiresAt) {
@@ -587,23 +662,67 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 	return ApprovedEffect{}, &PendingError{Approval: g.approvals[id].clone()}
 }
 
-// Complete records the outcome of an effect Authorize released. err == nil
-// means it succeeded; otherwise its message is kept as the failure.
-func (g *Gate) Complete(id string, effectErr error) error {
+// Complete records the outcome of an effect this gate released. effectErr ==
+// nil means it succeeded with receipt — its result as plain JSON values, which
+// later re-runs receive instead of executing again; otherwise the error's
+// message is kept as the failure.
+func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
+	if ae.gate != g {
+		return fmt.Errorf("%w: effect was not released by this gate", ErrApprovalInvalid)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !g.inFlight[ae.id] {
+		return fmt.Errorf("%w: %s is not in flight", ErrApprovalInvalid, ae.id)
+	}
+	return g.record(ae.id, receipt, effectErr)
+}
+
+// Resolve records, after reconciling with the target, what happened to an
+// effect whose outcome is unknown (ErrOutcomeUnknown). Only a human in the
+// actor's tenant, who is not the actor, may resolve.
+func (g *Gate) Resolve(tenant, id string, by Principal, receipt any, effectErr error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	a := g.approvals[id]
+	if a == nil || a.Binding.Tenant != tenant {
+		return fmt.Errorf("%w: %s", ErrApprovalUnknown, id)
+	}
+	if err := mayDecide(a.Binding, by); err != nil {
+		return err
+	}
+	if a.State != StateExecuting || g.inFlight[id] {
+		return fmt.Errorf("%w: %s is %s, not of unknown outcome", ErrApprovalInvalid, id, a.State)
+	}
+	return g.record(id, receipt, effectErr)
+}
+
+func (g *Gate) record(id string, receipt any, effectErr error) error {
 	if err := g.usable(); err != nil {
 		return err
 	}
-	a := g.approvals[id]
-	if a == nil || a.State != StateExecuting {
-		return fmt.Errorf("%w: %s is not executing", ErrApprovalInvalid, id)
-	}
 	r := ledgerRecord{Op: "outcome", ID: id, OK: effectErr == nil, At: g.now().UTC()}
+	var badReceipt error
+	if effectErr == nil {
+		canon, err := canonicalJSON(receipt)
+		if err != nil {
+			// The effect happened but its result cannot be journaled: record
+			// it as failed so it is never run again, and say why.
+			badReceipt = fmt.Errorf("effect succeeded with an unrecordable receipt, reconcile with the target: %w", err)
+			effectErr = badReceipt
+			r.OK = false
+		} else {
+			r.Receipt = string(canon)
+		}
+	}
 	if effectErr != nil {
 		r.Reason = truncate(effectErr.Error(), maxFieldLen)
 	}
-	return g.append(r)
+	if err := g.append(r); err != nil {
+		return err
+	}
+	delete(g.inFlight, id)
+	return badReceipt
 }
 
 func truncate(s string, n int) string {
@@ -616,19 +735,21 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
-// Approve records a human's approval. Approve and Deny refuse a model, a
-// service, the actor itself, another tenant, a lapsed approval, or one bound to
-// a policy version that is no longer in force.
-func (g *Gate) Approve(id string, approver Principal, reason string) error {
-	return g.decide(id, approver, true, reason)
+// Approve records a human's approval of exactly the approval they were shown
+// (as returned by Pending or a PendingError). Approve and Deny refuse a model,
+// a service, the actor itself, another tenant, a binding that changed since it
+// was shown, a lapsed approval, or one bound to a policy version that is no
+// longer in force.
+func (g *Gate) Approve(shown Approval, approver Principal, reason string) error {
+	return g.decide(shown, approver, true, reason)
 }
 
 // Deny records a human's denial; the effect will never run under this key.
-func (g *Gate) Deny(id string, approver Principal, reason string) error {
-	return g.decide(id, approver, false, reason)
+func (g *Gate) Deny(shown Approval, approver Principal, reason string) error {
+	return g.decide(shown, approver, false, reason)
 }
 
-func (g *Gate) decide(id string, approver Principal, approved bool, reason string) error {
+func (g *Gate) decide(shown Approval, approver Principal, approved bool, reason string) error {
 	if len(reason) > maxFieldLen || !utf8.ValidString(reason) {
 		return fmt.Errorf("%w: reason must be at most %d bytes of UTF-8", ErrApprovalInvalid, maxFieldLen)
 	}
@@ -637,37 +758,40 @@ func (g *Gate) decide(id string, approver Principal, approved bool, reason strin
 	if err := g.usable(); err != nil {
 		return err
 	}
-	a := g.approvals[id]
+	a := g.approvals[shown.ID]
 	if a == nil {
-		return fmt.Errorf("%w: %s", ErrApprovalUnknown, id)
+		return fmt.Errorf("%w: %s", ErrApprovalUnknown, shown.ID)
 	}
 	if err := mayDecide(a.Binding, approver); err != nil {
 		return err
 	}
 	if a.State != StatePending {
-		return fmt.Errorf("%w: %s is %s", ErrApprovalDecided, id, a.State)
+		return fmt.Errorf("%w: %s is %s", ErrApprovalDecided, a.ID, a.State)
 	}
 	if a.Binding.PolicyVersion != g.policyVersion {
 		return fmt.Errorf("%w: bound to %s, in force %s", ErrPolicyChanged, a.Binding.PolicyVersion, g.policyVersion)
 	}
+	if !shown.Binding.equal(a.Binding) || shown.Params != a.Params {
+		return fmt.Errorf("%w: %s", ErrApprovalStale, a.ID)
+	}
 	now := g.now().UTC()
 	if !now.Before(a.Binding.ExpiresAt) {
-		return fmt.Errorf("%w: %s at %s", ErrApprovalExpired, id, a.Binding.ExpiresAt.Format(time.RFC3339))
+		return fmt.Errorf("%w: %s at %s", ErrApprovalExpired, a.ID, a.Binding.ExpiresAt.Format(time.RFC3339))
 	}
-	ap := approver
-	r := ledgerRecord{Op: "decision", ID: id, Approver: &ap, Approved: approved, Reason: reason, At: now}
+	ap, b := approver, a.Binding
+	r := ledgerRecord{Op: "decision", ID: a.ID, Binding: &b, Approver: &ap, Approved: approved, Reason: reason, At: now}
 	if approved {
 		r.UseBy = now.Add(g.ttl)
 	}
 	return g.append(r)
 }
 
-// Get returns a copy of one approval.
-func (g *Gate) Get(id string) (Approval, bool) {
+// Get returns a copy of one approval in tenant.
+func (g *Gate) Get(tenant, id string) (Approval, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	a, ok := g.approvals[id]
-	if !ok {
+	if !ok || a.Binding.Tenant != tenant {
 		return Approval{}, false
 	}
 	return a.clone(), true
@@ -698,18 +822,22 @@ func (g *Gate) Pending(tenant string) []Approval {
 }
 
 // Effect is a graph node with an external side effect (a payment, an email, a
-// write to a third-party system). It has no Run: the only way to execute it is
-// Execute with an ApprovedEffect, which only the Gate constructs, so the
-// scheduler cannot run it — and a wrapper cannot pass it off as a plain Step —
-// without a human approval. Spec derives the operation, target and exact
-// parameters from the node's inputs; Execute must act on the ApprovedEffect
-// alone. Add it to a graph with AddEffect.
+// write to a third-party system). It has no Run: the Scheduler executes it
+// only through its Gate, with the ApprovedEffect the gate issues after a human
+// approval. Spec derives the operation, target and exact parameters from the
+// node's inputs; Execute must act on the ApprovedEffect alone and return a
+// receipt (plain JSON values) of what happened; Emit maps a receipt to the
+// node's output ports. Emit is used both right after execution and when a
+// re-run finds the effect already done, so downstream nodes always see the
+// same outputs and a graph resumes past executed effects. Add it to a graph
+// with AddEffect.
 type Effect interface {
 	ID() string
 	Ins() []Port
 	Outs() []Port
 	Spec(in Inputs) (EffectSpec, error)
-	Execute(ctx context.Context, approved ApprovedEffect) (Outputs, error)
+	Execute(ctx context.Context, approved ApprovedEffect) (receipt any, err error)
+	Emit(receipt any) (Outputs, error)
 }
 
 // EffectSpec is what an Effect node is about to do.
