@@ -190,6 +190,7 @@ type EffectRequest struct {
 // (numbers are json.Number). Only a Gate issues a valid one.
 type ApprovedEffect struct {
 	gate                  *Gate
+	release               uint64 // which release of the approval this handle is
 	id, operation, target string
 	params                any
 	approver              Principal
@@ -400,7 +401,8 @@ type Gate struct {
 	size          int64
 	broken        error
 	approvals     map[string]*Approval
-	inFlight      map[string]bool // executing in this process, not yet reported
+	inFlight      map[string]uint64 // executing in this process: id -> release
+	releases      uint64
 	policyVersion string
 	ttl           time.Duration
 	now           func() time.Time
@@ -417,14 +419,14 @@ func WithClock(now func() time.Time) GateOption { return func(g *Gate) { g.now =
 // stays decidable, and how long after a decision an approval stays usable. A
 // torn final line — a crash mid-append — is cut; any other bad record fails.
 func OpenGate(path, policyVersion string, ttl time.Duration, opts ...GateOption) (*Gate, error) {
-	if err := validField("policy version", policyVersion); err != nil || ttl <= 0 {
-		return nil, fmt.Errorf("%w: gate needs a policy version and a positive ttl", ErrApprovalInvalid)
+	if err := validField("policy version", policyVersion); err != nil || ttl < time.Second || ttl%time.Second != 0 {
+		return nil, fmt.Errorf("%w: gate needs a policy version and a ttl of whole seconds", ErrApprovalInvalid)
 	}
 	f, err := openLedger(path)
 	if err != nil {
 		return nil, err
 	}
-	g := &Gate{f: f, approvals: map[string]*Approval{}, inFlight: map[string]bool{},
+	g := &Gate{f: f, approvals: map[string]*Approval{}, inFlight: map[string]uint64{},
 		policyVersion: policyVersion, ttl: ttl, now: time.Now}
 	for _, o := range opts {
 		o(g)
@@ -659,7 +661,7 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 		case StateFailed:
 			return ApprovedEffect{}, fmt.Errorf("%w: %s: %s", ErrEffectFailed, id, a.Outcome)
 		case StateExecuting:
-			if g.inFlight[id] {
+			if _, ok := g.inFlight[id]; ok {
 				return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrInFlight, id)
 			}
 			return ApprovedEffect{}, fmt.Errorf("%w: %s", ErrOutcomeUnknown, id)
@@ -672,8 +674,9 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 				if err := g.append(ledgerRecord{Op: "execute", ID: id, At: now}); err != nil {
 					return ApprovedEffect{}, err
 				}
-				g.inFlight[id] = true
-				return ApprovedEffect{gate: g, id: id, operation: a.Binding.Operation, target: a.Binding.Target,
+				g.releases++
+				g.inFlight[id] = g.releases
+				return ApprovedEffect{gate: g, release: g.releases, id: id, operation: a.Binding.Operation, target: a.Binding.Target,
 					params: params, approver: *a.Approver}, nil
 			}
 		case StatePending:
@@ -689,15 +692,16 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 	return ApprovedEffect{}, &PendingError{Approval: g.approvals[id].clone()}
 }
 
-// Complete records the outcome of an effect this gate released:
+// Complete records the outcome of an effect this gate released. Each handle is
+// single use: only the handle of the current release is accepted.
 //
 //   - effectErr == nil: it succeeded with receipt — its result as plain JSON
 //     values, which later re-runs receive instead of executing again;
-//   - wraps ErrNotPerformed: it certainly did not happen; it stays approved and
-//     may be attempted again;
-//   - wraps ErrOutcomeUnknown, context.Canceled or context.DeadlineExceeded: it
-//     may or may not have happened; nothing is recorded and it waits for a
-//     human to reconcile and Resolve it;
+//   - wraps ErrOutcomeUnknown, context.Canceled or context.DeadlineExceeded
+//     (even alongside ErrNotPerformed): it may or may not have happened;
+//     nothing is recorded and it waits for a human to reconcile and Resolve it;
+//   - otherwise wraps ErrNotPerformed: it certainly did not happen; it stays
+//     approved and may be attempted again;
 //   - any other error: it failed; the message is kept and it never runs again.
 func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 	if ae.gate != g {
@@ -705,10 +709,15 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.inFlight[ae.id] {
-		return fmt.Errorf("%w: %s is not in flight", ErrApprovalInvalid, ae.id)
+	if rel, ok := g.inFlight[ae.id]; !ok || rel != ae.release {
+		return fmt.Errorf("%w: %s is not in flight under this release", ErrApprovalInvalid, ae.id)
 	}
 	switch {
+	case errors.Is(effectErr, ErrOutcomeUnknown), errors.Is(effectErr, context.Canceled), errors.Is(effectErr, context.DeadlineExceeded):
+		// Anything suggesting the effect may have happened wins over
+		// ErrNotPerformed, so a joined "leg 1 not sent, leg 2 unknown" is unknown.
+		delete(g.inFlight, ae.id)
+		return nil
 	case errors.Is(effectErr, ErrNotPerformed):
 		if err := g.usable(); err != nil {
 			return err
@@ -716,9 +725,6 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 		if err := g.append(ledgerRecord{Op: "outcome", ID: ae.id, Retry: true, At: g.clock()}); err != nil {
 			return err
 		}
-		delete(g.inFlight, ae.id)
-		return nil
-	case errors.Is(effectErr, ErrOutcomeUnknown), errors.Is(effectErr, context.Canceled), errors.Is(effectErr, context.DeadlineExceeded):
 		delete(g.inFlight, ae.id)
 		return nil
 	}
@@ -731,7 +737,14 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 func (g *Gate) abandon(ae ApprovedEffect) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.inFlight, ae.id)
+	if rel, ok := g.inFlight[ae.id]; ok && rel == ae.release {
+		delete(g.inFlight, ae.id)
+	}
+}
+
+func (g *Gate) isInFlight(id string) bool {
+	_, ok := g.inFlight[id]
+	return ok
 }
 
 // Resolve records, after reconciling with the target, what happened to an
@@ -747,7 +760,7 @@ func (g *Gate) Resolve(tenant, id string, by Principal, receipt any, effectErr e
 	if err := mayDecide(a.Binding, by); err != nil {
 		return err
 	}
-	if a.State != StateExecuting || g.inFlight[id] {
+	if _, ok := g.inFlight[id]; a.State != StateExecuting || ok {
 		return fmt.Errorf("%w: %s is %s, not of unknown outcome", ErrApprovalInvalid, id, a.State)
 	}
 	return g.record(id, receipt, effectErr)
@@ -865,7 +878,7 @@ func (g *Gate) List(tenant string, states ...ApprovalState) []Approval {
 			continue
 		}
 		for _, st := range states {
-			if a.State == st && !(st == StateExecuting && g.inFlight[a.ID]) {
+			if a.State == st && !(st == StateExecuting && g.isInFlight(a.ID)) {
 				out = append(out, a.clone())
 				break
 			}

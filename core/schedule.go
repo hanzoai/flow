@@ -85,7 +85,7 @@ func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in I
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil { // cancelled before anything was attempted
-		return nil, errors.Join(err, s.gate.Complete(approved, nil, fmt.Errorf("%w: %w", ErrNotPerformed, err)))
+		return nil, errors.Join(err, s.gate.Complete(approved, nil, ErrNotPerformed))
 	}
 	receipt, runErr := s.execute(ctx, e, approved)
 	if err := s.gate.Complete(approved, receipt, runErr); err != nil {
@@ -105,16 +105,19 @@ func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in I
 	return e.Emit(recorded) // the same form a resumed run receives
 }
 
-// execute runs the effect; if it panics, the effect is released as of unknown
-// outcome (a human must reconcile and Resolve it) and the panic continues.
+// execute runs the effect; if it does not return — a panic, or
+// runtime.Goexit — the effect is released as of unknown outcome (a human must
+// reconcile and Resolve it) and the panic or exit continues.
 func (s *Scheduler) execute(ctx context.Context, e Effect, ae ApprovedEffect) (receipt any, err error) {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if !returned {
 			s.gate.abandon(ae)
-			panic(p)
 		}
 	}()
-	return e.Execute(ctx, ae)
+	receipt, err = e.Execute(ctx, ae)
+	returned = true
+	return receipt, err
 }
 
 // Run executes g in the given mode and returns the outputs of the graph's terminal

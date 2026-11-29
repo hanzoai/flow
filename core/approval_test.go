@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -743,12 +744,12 @@ func (f flakyPayment) Execute(ctx context.Context, ae ApprovedEffect) (any, erro
 	return f.sendPayment.Execute(ctx, ae)
 }
 
-func flakyGraph(t *testing.T, f flakyPayment) *Graph {
+func flakyGraph(t *testing.T, f Effect) *Graph {
 	t.Helper()
 	g := NewGraph()
 	must(t, g.Add(source{id: "a", v: "invoice 42"}))
 	must(t, g.AddEffect(f))
-	must(t, g.Wire(PortRef{"a", "out"}, PortRef{f.id, "in"}))
+	must(t, g.Wire(PortRef{"a", "out"}, PortRef{f.ID(), "in"}))
 	return g
 }
 
@@ -869,5 +870,67 @@ func TestApproval_ClosedGateRefusesWork(t *testing.T) {
 	must(t, g.Close())
 	if _, err := g.Authorize(payment(1)); !errors.Is(err, ErrGateClosed) {
 		t.Fatalf("after close: want ErrGateClosed, got %v", err)
+	}
+}
+
+// --- round 4 ---
+
+func TestApproval_UsedHandleCannotCompleteALaterRelease(t *testing.T) {
+	g := openTestGate(t, ledgerPath(t), "p1", newClock())
+	approve(t, g, payment(100))
+	ae1, err := g.Authorize(payment(100))
+	must(t, err)
+	must(t, g.Complete(ae1, nil, ErrNotPerformed))
+	ae2, err := g.Authorize(payment(100)) // attempt 2 executing
+	must(t, err)
+	for _, late := range []error{ErrNotPerformed, nil} {
+		if err := g.Complete(ae1, map[string]any{"late": true}, late); !errors.Is(err, ErrApprovalInvalid) {
+			t.Fatalf("stale handle (%v): want ErrApprovalInvalid, got %v", late, err)
+		}
+	}
+	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrInFlight) {
+		t.Fatalf("while attempt 2 runs: want ErrInFlight, got %v", err)
+	}
+	must(t, g.Complete(ae2, "ok", nil))
+}
+
+func TestApproval_UnknownWinsOverNotPerformed(t *testing.T) {
+	g := openTestGate(t, ledgerPath(t), "p1", newClock())
+	approve(t, g, payment(100))
+	ae, err := g.Authorize(payment(100))
+	must(t, err)
+	both := errors.Join(fmt.Errorf("leg1: %w", ErrNotPerformed), fmt.Errorf("leg2: %w", ErrOutcomeUnknown))
+	must(t, g.Complete(ae, nil, both))
+	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("joined error: want ErrOutcomeUnknown, got %v", err)
+	}
+}
+
+func TestScheduler_GoexitInExecuteBecomesUnknown(t *testing.T) {
+	calls := 0
+	pay := sendPayment{id: "pay", calls: &calls}
+	gate := openTestGate(t, ledgerPath(t), "p1", newClock())
+	ctx := approvedRun(t, gate, paymentGraph(t, pay))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		New().WithGate(gate).Run(ctx, flakyGraph(t, goexitPayment{pay}), InProcess, nil)
+	}()
+	<-done
+	if got := gate.List("acme", StateExecuting); len(got) != 1 {
+		t.Fatalf("Goexit effect not released for reconciliation: %d", len(got))
+	}
+}
+
+type goexitPayment struct{ sendPayment }
+
+func (g goexitPayment) Execute(context.Context, ApprovedEffect) (any, error) {
+	runtime.Goexit()
+	return nil, nil
+}
+
+func TestOpenGate_RejectsSubSecondTTL(t *testing.T) {
+	if _, err := OpenGate(ledgerPath(t), "p1", time.Hour+time.Nanosecond); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("sub-second ttl: want ErrApprovalInvalid, got %v", err)
 	}
 }
