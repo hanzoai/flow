@@ -23,13 +23,14 @@
 // domain knowledge — it is the seam every node-pack and every execution backend
 // plugs into.
 //
-// External side effects are gated. A Step that also implements Effect never runs
-// until its Gate (approval.go) has durably consumed a human approval bound to
-// the effect's operation, actor, tenant, target, parameter digest, expiry and
-// policy version. Only a human who is not the actor may decide — a model can
-// never approve its own action — and a consumed approval never authorizes the
-// effect twice, so retried or duplicated triggers cannot repeat it. The gate's
-// ledger is a local fsynced journal: pending approvals survive restart with no
-// hosted scheduler. Durable step checkpointing remains the Durable backend's
-// (hanzoai/tasks, HIP-1062); the gate is the approval rule every backend shares.
+// External side effects are gated. An Effect node (approval.go) has no Run; it
+// executes only with an ApprovedEffect the Gate issues after a human approval
+// bound to operation, actor, tenant, target, exact canonical parameters,
+// expiry and policy version. Only a human who is not the actor may decide — a
+// model can never approve its own action — and each (tenant, actor, key)
+// executes at most once, so retried or duplicated triggers cannot repeat it.
+// The gate's ledger is a locked, fsynced local journal: pending approvals
+// survive restart with no hosted scheduler. Durable step checkpointing remains
+// the Durable backend's (hanzoai/tasks, HIP-1062); the gate is the approval
+// rule every backend shares.
 package flow

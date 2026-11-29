@@ -17,21 +17,14 @@ type Scheduler struct {
 	gate     *Gate
 }
 
-// Effect is a Step with an external side effect (a payment, an email, a write
-// to a third-party system). The scheduler never runs one without a consumed
-// human approval from its Gate: no gate, no identity, or no approval — no effect.
-// Spec derives the effect's operation, target and exact parameters from the
-// step's inputs, which is what the approval is bound to.
-type Effect interface {
-	Step
-	Spec(in Inputs) (EffectSpec, error)
-}
-
-// EffectSpec is what an Effect step is about to do.
-type EffectSpec struct {
-	Operation string
-	Target    string
-	Params    any
+// New builds a scheduler over the given backends (one per Mode). InProcess is
+// always available as a fallback so a scheduler is never empty.
+func New(backends ...Backend) *Scheduler {
+	s := &Scheduler{backends: map[Mode]Backend{InProcess: inProcess{}}}
+	for _, b := range backends {
+		s.backends[b.Mode()] = b
+	}
+	return s
 }
 
 // RunIdentity is who a run acts as and its idempotency key. It comes from the
@@ -50,40 +43,39 @@ func WithRunIdentity(ctx context.Context, id RunIdentity) context.Context {
 	return context.WithValue(ctx, runIdentityKey{}, id)
 }
 
-// ErrUngatedEffect: an Effect step was reached with no gate or no run identity.
-var ErrUngatedEffect = errors.New("flow: effect step needs an approval gate and a run identity")
+// ErrUngatedEffect: an Effect was reached with no gate or no run identity.
+var ErrUngatedEffect = errors.New("flow: effect needs an approval gate and a run identity")
 
-// WithGate makes the scheduler authorize every Effect step through g.
+// WithGate makes the scheduler authorize every Effect through g.
 func (s *Scheduler) WithGate(g *Gate) *Scheduler {
 	s.gate = g
 	return s
 }
 
-// authorize gates one Effect step. The approval key is the run key plus the
-// step ID, so each effect in a run has its own approval.
-func (s *Scheduler) authorize(ctx context.Context, stepID string, e Effect, in Inputs) error {
+// runEffect authorizes one Effect through the gate, executes exactly what was
+// approved, and journals the outcome. The approval key is the run key and the
+// node ID, length-prefixed so no two (run, node) pairs share a key.
+func (s *Scheduler) runEffect(ctx context.Context, nodeID string, e Effect, in Inputs) (Outputs, error) {
 	id, ok := ctx.Value(runIdentityKey{}).(RunIdentity)
 	if s.gate == nil || !ok || id.Key == "" {
-		return ErrUngatedEffect
+		return nil, ErrUngatedEffect
 	}
 	spec, err := e.Spec(in)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return s.gate.Authorize(EffectRequest{
-		Key: id.Key + "/" + stepID, Operation: spec.Operation, Target: spec.Target,
-		Params: spec.Params, Actor: id.Actor,
+	approved, err := s.gate.Authorize(EffectRequest{
+		Key:       fmt.Sprintf("%d:%s/%s", len(id.Key), id.Key, nodeID),
+		Operation: spec.Operation, Target: spec.Target, Params: spec.Params, Actor: id.Actor,
 	})
-}
-
-// New builds a scheduler over the given backends (one per Mode). InProcess is
-// always available as a fallback so a scheduler is never empty.
-func New(backends ...Backend) *Scheduler {
-	s := &Scheduler{backends: map[Mode]Backend{InProcess: inProcess{}}}
-	for _, b := range backends {
-		s.backends[b.Mode()] = b
+	if err != nil {
+		return nil, err
 	}
-	return s
+	out, runErr := e.Execute(ctx, approved)
+	if err := s.gate.Complete(approved.ApprovalID(), runErr); err != nil {
+		return nil, errors.Join(runErr, err)
+	}
+	return out, runErr
 }
 
 // Run executes g in the given mode and returns the outputs of the graph's terminal
@@ -127,12 +119,13 @@ func (s *Scheduler) Run(ctx context.Context, g *Graph, mode Mode, in map[string]
 				stepIn[p.Name] = v // graph source input
 			}
 		}
-		if e, ok := step.(Effect); ok {
-			if err := s.authorize(ctx, id, e, stepIn); err != nil {
-				return nil, fmt.Errorf("flow: step %q: %w", id, err)
-			}
+		var out Outputs
+		switch n := step.(type) {
+		case Effect:
+			out, err = s.runEffect(ctx, id, n, stepIn)
+		case Step:
+			out, err = backend.Exec(ctx, n, stepIn)
 		}
-		out, err := backend.Exec(ctx, step, stepIn)
 		if err != nil {
 			return nil, fmt.Errorf("flow: step %q: %w", id, err)
 		}

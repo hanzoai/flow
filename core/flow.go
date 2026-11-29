@@ -54,18 +54,32 @@ type Edge struct {
 	To   PortRef // an In port of To.Step
 }
 
-// Graph is a DAG of steps wired output-port -> input-port. Build it with Add +
-// Wire, then Validate (port types + acyclicity) before handing it to a Scheduler.
+// node is what a graph holds: a Step, or an Effect (approval.go).
+type node interface {
+	ID() string
+	Ins() []Port
+	Outs() []Port
+}
+
+// Graph is a DAG of steps wired output-port -> input-port. Build it with Add,
+// AddEffect and Wire, then Validate (port types + acyclicity) before handing it
+// to a Scheduler.
 type Graph struct {
-	steps map[string]Step
+	steps map[string]node
 	edges []Edge
 }
 
 // NewGraph returns an empty graph.
-func NewGraph() *Graph { return &Graph{steps: map[string]Step{}} }
+func NewGraph() *Graph { return &Graph{steps: map[string]node{}} }
 
 // Add registers a step. A duplicate ID is an error — IDs are the graph's identity.
-func (g *Graph) Add(s Step) error {
+func (g *Graph) Add(s Step) error { return g.add(s) }
+
+// AddEffect registers an Effect node: it runs only through the scheduler's
+// approval Gate.
+func (g *Graph) AddEffect(e Effect) error { return g.add(e) }
+
+func (g *Graph) add(s node) error {
 	id := s.ID()
 	if id == "" {
 		return fmt.Errorf("flow: step has empty ID")
