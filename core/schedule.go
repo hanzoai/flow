@@ -2,6 +2,7 @@ package flow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 )
@@ -13,6 +14,66 @@ import (
 // (value-domain, Mode), is the whole platform's execution model.
 type Scheduler struct {
 	backends map[Mode]Backend
+	gate     *Gate
+}
+
+// Effect is a Step with an external side effect (a payment, an email, a write
+// to a third-party system). The scheduler never runs one without a consumed
+// human approval from its Gate: no gate, no identity, or no approval — no effect.
+// Spec derives the effect's operation, target and exact parameters from the
+// step's inputs, which is what the approval is bound to.
+type Effect interface {
+	Step
+	Spec(in Inputs) (EffectSpec, error)
+}
+
+// EffectSpec is what an Effect step is about to do.
+type EffectSpec struct {
+	Operation string
+	Target    string
+	Params    any
+}
+
+// RunIdentity is who a run acts as and its idempotency key. It comes from the
+// authenticated principal of the trigger (IAM token, local identity, the
+// schedule's service principal), never from graph data. Key is stable across
+// retries and duplicate deliveries of the same trigger.
+type RunIdentity struct {
+	Key   string
+	Actor Principal
+}
+
+type runIdentityKey struct{}
+
+// WithRunIdentity attaches the run's identity to ctx for Run.
+func WithRunIdentity(ctx context.Context, id RunIdentity) context.Context {
+	return context.WithValue(ctx, runIdentityKey{}, id)
+}
+
+// ErrUngatedEffect: an Effect step was reached with no gate or no run identity.
+var ErrUngatedEffect = errors.New("flow: effect step needs an approval gate and a run identity")
+
+// WithGate makes the scheduler authorize every Effect step through g.
+func (s *Scheduler) WithGate(g *Gate) *Scheduler {
+	s.gate = g
+	return s
+}
+
+// authorize gates one Effect step. The approval key is the run key plus the
+// step ID, so each effect in a run has its own approval.
+func (s *Scheduler) authorize(ctx context.Context, stepID string, e Effect, in Inputs) error {
+	id, ok := ctx.Value(runIdentityKey{}).(RunIdentity)
+	if s.gate == nil || !ok || id.Key == "" {
+		return ErrUngatedEffect
+	}
+	spec, err := e.Spec(in)
+	if err != nil {
+		return err
+	}
+	return s.gate.Authorize(EffectRequest{
+		Key: id.Key + "/" + stepID, Operation: spec.Operation, Target: spec.Target,
+		Params: spec.Params, Actor: id.Actor,
+	})
 }
 
 // New builds a scheduler over the given backends (one per Mode). InProcess is
@@ -64,6 +125,11 @@ func (s *Scheduler) Run(ctx context.Context, g *Graph, mode Mode, in map[string]
 				stepIn[p.Name] = produced[key(up)]
 			} else if v, ok := in[key(ref)]; ok {
 				stepIn[p.Name] = v // graph source input
+			}
+		}
+		if e, ok := step.(Effect); ok {
+			if err := s.authorize(ctx, id, e, stepIn); err != nil {
+				return nil, fmt.Errorf("flow: step %q: %w", id, err)
 			}
 		}
 		out, err := backend.Exec(ctx, step, stepIn)
