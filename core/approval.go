@@ -563,7 +563,11 @@ func (g *Gate) append(r ledgerRecord) error {
 		return fmt.Errorf("%w: %v", ErrGateBroken, err)
 	}
 	g.size += int64(len(line))
-	return g.apply(r)
+	if err := g.apply(r); err != nil {
+		g.broken = err // disk holds a record memory refused: stop, reopen fails closed
+		return fmt.Errorf("%w: %v", ErrGateBroken, err)
+	}
+	return nil
 }
 
 // mayDecide is the separation-of-duties rule: a decision comes from a human in
@@ -700,8 +704,8 @@ func (g *Gate) Authorize(req EffectRequest) (ApprovedEffect, error) {
 //   - wraps ErrOutcomeUnknown, context.Canceled or context.DeadlineExceeded
 //     (even alongside ErrNotPerformed): it may or may not have happened;
 //     nothing is recorded and it waits for a human to reconcile and Resolve it;
-//   - otherwise wraps ErrNotPerformed: it certainly did not happen; it stays
-//     approved and may be attempted again;
+//   - wraps only ErrNotPerformed (every joined leg says not performed): it
+//     certainly did not happen; it stays approved and may be attempted again;
 //   - any other error: it failed; the message is kept and it never runs again.
 func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 	if ae.gate != g {
@@ -718,7 +722,7 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 		// ErrNotPerformed, so a joined "leg 1 not sent, leg 2 unknown" is unknown.
 		delete(g.inFlight, ae.id)
 		return nil
-	case errors.Is(effectErr, ErrNotPerformed):
+	case errors.Is(effectErr, ErrNotPerformed) && onlyNotPerformed(effectErr):
 		if err := g.usable(); err != nil {
 			return err
 		}
@@ -729,6 +733,30 @@ func (g *Gate) Complete(ae ApprovedEffect, receipt any, effectErr error) error {
 		return nil
 	}
 	return g.record(ae.id, receipt, effectErr)
+}
+
+// onlyNotPerformed reports whether every leaf of err's tree says "not
+// performed": a joined error with any other failure (an HTTP 500 after a debit)
+// is a failure, not a safe retry.
+func onlyNotPerformed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == ErrNotPerformed {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			if !onlyNotPerformed(e) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return onlyNotPerformed(u.Unwrap())
+	}
+	return false
 }
 
 // abandon releases an in-flight effect without an outcome (its executor
@@ -828,7 +856,7 @@ func (g *Gate) decide(shown Approval, approver Principal, approved bool, reason 
 		return err
 	}
 	a := g.approvals[shown.ID]
-	if a == nil {
+	if a == nil || a.Binding.Tenant != approver.Tenant {
 		return fmt.Errorf("%w: %s", ErrApprovalUnknown, shown.ID)
 	}
 	if err := mayDecide(a.Binding, approver); err != nil {

@@ -156,8 +156,8 @@ func TestApproval_OtherTenantCannotApproveOrSee(t *testing.T) {
 	g := openTestGate(t, ledgerPath(t), "p1", newClock())
 	a := pending(t, authErr(g.Authorize(payment(100))))
 	mallory := Principal{ID: "user:mallory", Tenant: "globex", Kind: KindHuman}
-	if err := g.Approve(a, mallory, ""); !errors.Is(err, ErrApprovalForbidden) {
-		t.Fatalf("cross-tenant: want ErrApprovalForbidden, got %v", err)
+	if err := g.Approve(a, mallory, ""); !errors.Is(err, ErrApprovalUnknown) {
+		t.Fatalf("cross-tenant: want ErrApprovalUnknown, got %v", err)
 	}
 	if got := g.Pending("globex"); len(got) != 0 {
 		t.Fatalf("other tenant sees %d pending approvals", len(got))
@@ -932,5 +932,16 @@ func (g goexitPayment) Execute(context.Context, ApprovedEffect) (any, error) {
 func TestOpenGate_RejectsSubSecondTTL(t *testing.T) {
 	if _, err := OpenGate(ledgerPath(t), "p1", time.Hour+time.Nanosecond); !errors.Is(err, ErrApprovalInvalid) {
 		t.Fatalf("sub-second ttl: want ErrApprovalInvalid, got %v", err)
+	}
+}
+
+func TestApproval_NotPerformedJoinedWithFailureIsFailure(t *testing.T) {
+	g := openTestGate(t, ledgerPath(t), "p1", newClock())
+	approve(t, g, payment(100))
+	ae, err := g.Authorize(payment(100))
+	must(t, err)
+	must(t, g.Complete(ae, nil, errors.Join(ErrNotPerformed, errors.New("leg2: HTTP 500 after debit"))))
+	if _, err := g.Authorize(payment(100)); !errors.Is(err, ErrEffectFailed) {
+		t.Fatalf("joined with failure: want ErrEffectFailed, got %v", err)
 	}
 }
