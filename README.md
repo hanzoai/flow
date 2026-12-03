@@ -1,105 +1,86 @@
 ## Workflow Templates
-### Router
+```markdown
+# RAG (Router Agent Gateway) Workflow Template
+
 ```json
 {
-  "name": "Router",
-  "description": "Route incoming requests to the appropriate handler",
-  "inputs": {
-    "request": {
-      "type": "object",
-      "properties": {
-        "method": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        },
-        "body": {
-          "type": "object"
-        }
-      }
-    }
-  },
-  "outputs": {
-    "response": {
-      "type": "object"
-    }
-  },
-  "handlers": [
+  "name": "RAG Workflow",
+  "description": "A basic workflow template for RAG",
+  "steps": [
     {
-      "method": "GET",
-      "path": "/users",
-      "handler": "get_users"
+      "name": "Step 1",
+      "action": "action1"
     },
     {
-      "method": "POST",
-      "path": "/users",
-      "handler": "create_user"
+      "name": "Step 2",
+      "action": "action2"
     }
   ]
 }
 ```
 
-### RAG
+# Router Workflow Template
+
 ```json
 {
-  "name": "RAG",
-  "description": "Run a Ragged Agent",
-  "inputs": {
-    "agent": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      }
-    }
-  },
-  "outputs": {
-    "result": {
-      "type": "object"
-    }
-  },
-  "handlers": [
+  "name": "Router Workflow",
+  "description": "A basic workflow template for Router",
+  "steps": [
     {
-      "name": "run_ragged_agent",
-      "handler": "run_ragged_agent"
+      "name": "Step 1",
+      "action": "action1"
+    },
+    {
+      "name": "Step 2",
+      "action": "action2"
     }
   ]
 }
 ```
 
-### Tool Agent
+# Tool Agent Workflow Template
+
 ```json
 {
-  "name": "Tool Agent",
-  "description": "Run a Tool Agent",
-  "inputs": {
-    "tool": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      }
-    }
-  },
-  "outputs": {
-    "result": {
-      "type": "object"
-    }
-  },
-  "handlers": [
+  "name": "Tool Agent Workflow",
+  "description": "A basic workflow template for Tool Agent",
+  "steps": [
     {
-      "name": "run_tool_agent",
-      "handler": "run_tool_agent"
+      "name": "Step 1",
+      "action": "action1"
+    },
+    {
+      "name": "Step 2",
+      "action": "action2"
     }
   ]
 }
 ```
+
+## Workflow Configuration
+```markdown
+To configure the workflow templates, create a new file in the `config` directory with a `.json` extension, e.g. `workflow.json`. Add the following configuration:
+```json
+{
+  "workflows": [
+    {
+      "name": "RAG Workflow",
+      "template": "RAG Workflow Template"
+    },
+    {
+      "name": "Router Workflow",
+      "template": "Router Workflow Template"
+    },
+    {
+      "name": "Tool Agent Workflow",
+      "template": "Tool Agent Workflow Template"
+    }
+  ]
+}
+```
+## Running the Workflows
+```bash
+uv run flow --config=workflow.json
+```
+```|im_endassistant
+assistant
