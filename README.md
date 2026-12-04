@@ -25,23 +25,38 @@
 
 ### Install locally (recommended)
 
-Requires Python 3.10-3.13 and [uv](https://docs.astral.sh/uv/getting-started/installation/) (recommended package manager).
+Requires Python 3.12–3.13 (matching `pyproject.toml`) and [uv](https://docs.astral.sh/uv/getting-started/installation/) (recommended package manager).
 
 #### Install
 
 From a fresh directory, run:
 ```shell
-uv pip install hanzoflow -U
+uv pip install hanzo-flow -U
 ```
 
 #### Run
 
 To start Hanzo Flow, run:
 ```shell
-uv run hanzoflow run
+uv run flow run
 ```
 
 Hanzo Flow starts at http://127.0.0.1:7860.
+
+### Local `hanzoai/engine` starter workflows
+
+To run against a local `hanzoai/engine` OpenAI-compatible server (`http://127.0.0.1:1234/v1`) without cloud API keys, set `HANZO_BASE_URL=http://127.0.0.1:1234/v1` (loopback endpoints do not require `HANZO_API_KEY`) and load one of the bundled starter templates in `src/backend/base/flow/initial_setup/starter_projects/`:
+
+- `Local Engine RAG.json`
+- `Local Engine Router.json`
+- `Local Engine Tool Agent.json`
+
+Validate templates locally with:
+```shell
+uv run lfx validate "src/backend/base/flow/initial_setup/starter_projects/Local Engine RAG.json" \
+  "src/backend/base/flow/initial_setup/starter_projects/Local Engine Router.json" \
+  "src/backend/base/flow/initial_setup/starter_projects/Local Engine Tool Agent.json"
+```
 
 ## Other install options
 
