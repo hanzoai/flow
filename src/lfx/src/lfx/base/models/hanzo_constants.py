@@ -12,7 +12,7 @@ DEFAULT_HANZO_BASE_URL = "https://api.hanzo.ai/v1"
 
 def hanzo_base_url() -> str:
     """Return the configured Hanzo Enso OpenAI-compatible API base URL."""
-    return (os.getenv("HANZO_AI_BASE_URL") or DEFAULT_HANZO_BASE_URL).strip().rstrip("/")
+    return (os.getenv("HANZO_AI_BASE_URL") or os.getenv("HANZO_BASE_URL") or DEFAULT_HANZO_BASE_URL).strip().rstrip("/")
 
 
 def hanzo_enso_auto_enabled() -> bool:

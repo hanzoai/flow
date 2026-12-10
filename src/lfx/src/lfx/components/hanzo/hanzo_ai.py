@@ -1,5 +1,6 @@
 import os
 from typing import Any
+from urllib.parse import urlparse
 
 from langchain_openai import ChatOpenAI
 from pydantic.v1 import SecretStr
@@ -22,7 +23,13 @@ from lfx.log.logger import logger
 # (Zen / DeepSeek / GLM / ...). This is the one backend for all: flow never talks
 # to a raw provider SDK — it talks to the gateway, which routes and bills centrally.
 HANZO_DEFAULT_BASE_URL = "https://api.hanzo.ai/v1"
+HANZO_LOCAL_ENGINE_API_KEY = "local-engine"
 HANZO_MODEL_NAMES = ["zen5-pro", "zen5", "zen5-coder", "zen5-flash", "best"]
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower() in _LOOPBACK_HOSTS
 
 
 class HanzoAIModelComponent(LCModelComponent):
@@ -88,11 +95,19 @@ class HanzoAIModelComponent(LCModelComponent):
         logger.debug(f"Hanzo AI request with model: {self.model_name}")
 
         api_key: Any = self.api_key
-        if isinstance(api_key, SecretStr):
+        if isinstance(api_key, SecretStr) or hasattr(api_key, "get_secret_value"):
             api_key = api_key.get_secret_value()
         api_key = api_key or os.getenv("HANZO_API_KEY")
 
-        base_url = self.base_url or os.getenv("HANZO_BASE_URL") or HANZO_DEFAULT_BASE_URL
+        env_base_url = (os.getenv("HANZO_BASE_URL") or os.getenv("HANZO_AI_BASE_URL") or "").strip()
+        configured_base_url = (self.base_url or "").strip()
+        if configured_base_url and configured_base_url != HANZO_DEFAULT_BASE_URL:
+            base_url = configured_base_url
+        else:
+            base_url = env_base_url or configured_base_url or HANZO_DEFAULT_BASE_URL
+
+        if not api_key and _is_loopback_url(base_url):
+            api_key = HANZO_LOCAL_ENGINE_API_KEY
 
         model_kwargs = dict(self.model_kwargs or {})
         model_kwargs.pop("api_key", None)  # never let a stray api_key in kwargs override
