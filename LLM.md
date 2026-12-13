@@ -2,7 +2,7 @@
 
 Two things live here, and only two:
 
-- `web/` — the Flow canvas, a static single-page app. Built by `spa build`
+- `web/` — the Flow canvas, a static single-page app. Built by `spa build` (hanzo.ai/spa v1.4.13+)
   (hanzoai/spa, a Go binary embedding esbuild; no Vite, no Node build tooling).
   React 19, `@hanzo/gui` + `@hanzo/ui` + `@hanzo/design`, `@xyflow/react` for
   the canvas, `@hanzo/iam` for sign-in. Published by `hanzo.yml`'s `site:` lane

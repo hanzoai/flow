@@ -25,7 +25,7 @@ site:
     cd web
     corepack enable
     pnpm install --frozen-lockfile
-    GOBIN="$PWD/.bin" go install hanzo.ai/spa@latest
+    GOBIN="$PWD/.bin" go install hanzo.ai/spa@v1.4.13
     PATH="$PWD/.bin:$PATH" pnpm build
   on: [main]
   agent: flow.hanzo.ai
