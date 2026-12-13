@@ -1,12 +1,14 @@
 /**
  * Sign-in through Hanzo IAM (OIDC authorization code + PKCE) and the /v1/flow
- * client that carries its bearer. Discovery is read from api.hanzo.ai; the
- * token, refresh and userinfo calls go to this origin's /v1/iam. The SDK keeps
- * the session in localStorage (`hanzo_iam_*`).
+ * client that carries its bearer. The canvas is the browser half of Hanzo
+ * Factory, so it signs in as Factory's client, hanzo-git, with a code bound by
+ * PKCE and no secret; discovery, token, refresh and userinfo all go to
+ * api.hanzo.ai. The SDK keeps the session in localStorage (`hanzo_iam_*`).
  */
 import { IAM } from '@hanzo/iam/browser';
 
-import { client } from './api.ts';
+import { API, client } from './api.ts';
+import { BASE } from './route.tsx';
 
 export const CALLBACK = '/callback';
 
@@ -14,11 +16,11 @@ let sdk: IAM | null = null;
 
 function iam(): IAM {
   sdk ??= new IAM({
-    serverUrl: 'https://api.hanzo.ai',
-    clientId: 'hanzo-flow',
+    serverUrl: API,
+    clientId: 'hanzo-git',
     organization: 'hanzo',
-    redirectUri: location.origin + CALLBACK,
-    proxyBaseUrl: location.origin,
+    redirectUri: location.origin + BASE + CALLBACK,
+    proxyBaseUrl: API,
     scope: 'openid profile email',
   });
   return sdk;

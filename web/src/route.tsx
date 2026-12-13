@@ -2,9 +2,18 @@
  * The path router: the address bar is the state. `navigate` changes it,
  * `usePath` re-renders on any change (links, Back, Forward), `Link` is an
  * anchor that navigates in place. `useLeaveGuard` asks before leaving a screen
- * that holds unsaved work.
+ * that holds unsaved work. The app is mounted at BASE (factory.hanzo.ai/flow):
+ * paths the screens see are relative to it, addresses in the bar carry it.
  */
 import { useEffect, useSyncExternalStore, type MouseEvent, type ReactNode } from 'react';
+
+export const BASE = '/flow';
+
+/** The path under BASE, `/` at the mount itself. */
+function under(pathname: string): string {
+  if (pathname === BASE) return '/';
+  return pathname.startsWith(BASE + '/') ? pathname.slice(BASE.length) : pathname;
+}
 
 const listeners = new Set<() => void>();
 
@@ -13,8 +22,8 @@ let leaving: string | null = null;
 
 export function navigate(to: string, replace = false): void {
   if (leaving && !confirm(leaving)) return;
-  if (replace) history.replaceState(null, '', to);
-  else history.pushState(null, '', to);
+  if (replace) history.replaceState(null, '', BASE + to);
+  else history.pushState(null, '', BASE + to);
   for (const l of listeners) l();
 }
 
@@ -28,7 +37,7 @@ function subscribe(l: () => void): () => void {
 }
 
 export function usePath(): string {
-  return useSyncExternalStore(subscribe, () => location.pathname);
+  return useSyncExternalStore(subscribe, () => under(location.pathname));
 }
 
 export function Link({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
@@ -38,7 +47,7 @@ export function Link({ to, className, children }: { to: string; className?: stri
     navigate(to);
   };
   return (
-    <a href={to} className={className} onClick={go}>
+    <a href={BASE + to} className={className} onClick={go}>
       {children}
     </a>
   );

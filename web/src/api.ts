@@ -1,9 +1,10 @@
 /**
- * Client for cloud's /v1/flow API. The page and the API share an origin (the
- * ingress routes /v1/* on flow.hanzo.ai to cloud), so paths are relative.
- * `req` shapes each call; `send` performs one with the caller's bearer;
- * `client` binds the two into the typed calls the screens use.
+ * Client for cloud's /v1/flow API at api.hanzo.ai, the one API origin; the page
+ * is served from factory.hanzo.ai and the API allows that origin. `req` shapes
+ * each call; `send` performs one with the caller's bearer; `client` binds the
+ * two into the typed calls the screens use.
  */
+export const API = 'https://api.hanzo.ai';
 
 export type Workflow = {
   id: string;
@@ -132,7 +133,7 @@ export async function send<T>(r: Request, deps: Deps): Promise<T> {
     unauthorized();
     throw new ApiError(401, 'Signed out.');
   }
-  const res = await fetch(r.path, init(r, bearer));
+  const res = await fetch(API + r.path, init(r, bearer));
   const text = await res.text();
   let body: unknown = null;
   try {

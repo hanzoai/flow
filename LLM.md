@@ -1,4 +1,4 @@
-# Hanzo Flow
+# Flow — the Hanzo Factory canvas
 
 Two things live here, and only two:
 
@@ -6,7 +6,7 @@ Two things live here, and only two:
   (hanzoai/spa, a Go binary embedding esbuild; no Vite, no Node build tooling).
   React 19, `@hanzo/gui` + `@hanzo/ui` + `@hanzo/design`, `@xyflow/react` for
   the canvas, `@hanzo/iam` for sign-in. Published by `hanzo.yml`'s `site:` lane
-  as project `flow` (namespace hanzoai) and served at flow.hanzo.ai, where the
+  as project `flow` (namespace hanzoai) and served at factory.hanzo.ai/flow (built with base /flow into flow/), where the
   ingress sends `/v1` and `/.well-known` to cloud (hanzo-inc/universe
   `infra/sites/sites.yaml`, entry `flow-hanzo-ai`).
 - `core/` — `github.com/hanzoai/flow/core`, the Go step scheduler (topological
@@ -23,8 +23,8 @@ the Docker lane and the `flow` Deployment are deleted; do not bring any back.
 
 ## Auth
 
-IAM client `hanzo-flow` (declared in universe `iam-provision.yaml`, `type: spa`,
-host flow.hanzo.ai, callback `/callback`, plus `http://localhost:3000/callback`
+IAM client `hanzo-git`, Factory's own (universe `iam-provision.yaml`), with a PKCE
+code and no secret, returning to `https://factory.hanzo.ai/flow/callback`
 for `pnpm dev`). The SDK does PKCE against api.hanzo.ai and exchanges tokens at
 this origin's `/v1/iam`, so no request leaves the origin. The org is the
 token's; the UI never sends one.

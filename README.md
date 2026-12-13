@@ -1,8 +1,8 @@
-# Hanzo Flow
+# Flow — the Hanzo Factory canvas
 
 Build an agent workflow on a visual canvas, run it, read what it did.
 
-- **web/** — the canvas at [flow.hanzo.ai](https://flow.hanzo.ai): a static
+- **web/** — the canvas at [factory.hanzo.ai/flow](https://factory.hanzo.ai/flow): a static
   React app built by [hanzoai/spa](https://github.com/hanzoai/spa), signed in
   through Hanzo IAM, talking to `/v1/flow` on the same origin.
 - **core/** — the Go scheduler (`github.com/hanzoai/flow/core`): a step DAG

@@ -1,6 +1,7 @@
 /**
  * The shell: theme, sign-in gate, header and the three routes —
- * `/` workflows, `/w/{id}` editor, `/callback` sign-in completion.
+ * `/` workflows, `/w/{id}` editor, `/callback` sign-in completion — all under
+ * factory.hanzo.ai/flow (route.tsx BASE).
  */
 import { GuiProvider, Text, Theme, XStack, YStack } from '@hanzo/gui';
 import { Button } from '@hanzo/ui/primitives/Button';
@@ -54,7 +55,7 @@ function Screen({ scheme }: { scheme: Scheme }) {
       <YStack height="100%" bg="$background">
         <XStack height={48} px="$4" items="center" justify="space-between" borderBottomWidth={1} borderColor="$edge">
           <Link to="/" className="brand">
-            Hanzo Flow
+            Hanzo Factory · Flow
           </Link>
           <Button variant="ghost" size="sm" onClick={() => void signOut()}>
             Sign out

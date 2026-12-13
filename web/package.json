@@ -1,5 +1,5 @@
 {
-  "name": "@hanzo/flow-web",
+  "name": "@hanzo/factory-flow",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.24.0",
@@ -7,8 +7,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "build": "spa build -root . -out dist -public public -title \"Hanzo Flow\"",
-    "dev": "spa dev -root . -out dist-dev -public public -port 3000 -api https://api.hanzo.ai",
+    "build": "spa build -root . -out dist/flow -public public -base-path /flow -title \"Flow · Hanzo Factory\"",
+    "dev": "spa dev -root . -out dist-dev -public public -port 3000",
     "test": "node --experimental-strip-types --no-warnings --test 'src/**/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },

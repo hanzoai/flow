@@ -71,7 +71,7 @@ test('send calls fetch bare and returns the parsed body', async () => {
   const page = { items: [], total: 0, page: 1, size: 50, pages: 0 };
   const out = await send(req.list(), fake(200, page, calls));
   assert.deepEqual(out, page);
-  assert.equal(calls[0].url, '/v1/flow/workflows?page=1&size=50');
+  assert.equal(calls[0].url, 'https://api.hanzo.ai/v1/flow/workflows?page=1&size=50');
 });
 
 test('a 401 reports the refusal and throws', async () => {

@@ -1,5 +1,6 @@
-# Hanzo Flow: the canvas (web/) is a static export on the Sites plane at
-# flow.hanzo.ai; the engine is Hanzo Cloud's apps/flow at /v1/flow; core/ is
+# Flow: the canvas (web/) is a static export on the Sites plane, mounted in Hanzo
+# Factory at factory.hanzo.ai/flow; the engine is Hanzo Cloud's apps/flow at
+# api.hanzo.ai/v1/flow; core/ is
 # the Go scheduler cloud's Studio imports. Nothing here ships an image.
 test:
   - name: core
@@ -28,6 +29,5 @@ site:
     GOBIN="$PWD/.bin" go install hanzo.ai/spa@v1.4.13
     PATH="$PWD/.bin:$PATH" pnpm build
   on: [main]
-  agent: flow.hanzo.ai
 kms:
   org: hanzo
