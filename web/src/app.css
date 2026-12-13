@@ -1,0 +1,133 @@
+/* Layout and the parts drawn as plain DOM: the palette, canvas nodes and run output. Colours are @hanzo/design tokens. */
+
+body {
+  overflow: hidden;
+}
+
+.brand {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.crumb,
+a.name {
+  color: var(--text-primary);
+}
+
+.crumb:hover,
+a.name:hover {
+  text-decoration: underline;
+}
+
+.kind {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: start;
+  font: inherit;
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: grab;
+}
+
+.kind:hover:not(:disabled) {
+  border-color: var(--border-selected, var(--ring));
+}
+
+.kind:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kind-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.kind-summary {
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+
+.canvas {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+}
+
+.react-flow {
+  --xy-background-color: var(--background);
+  --xy-edge-stroke: var(--muted-foreground);
+  --xy-edge-label-background-color: var(--background);
+  --xy-edge-label-color: var(--muted-foreground);
+  --xy-handle-background-color: var(--foreground);
+  --xy-handle-border-color: var(--background);
+}
+
+.step {
+  position: relative;
+  min-width: 180px;
+  max-width: 240px;
+  padding: 10px 12px;
+  color: var(--foreground);
+  background: var(--card);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-md);
+}
+
+.step.selected {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px var(--ring);
+}
+
+.step-kind {
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+
+.step-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.react-flow__handle.yes,
+.port.yes {
+  top: 35%;
+}
+
+.react-flow__handle.no,
+.port.no {
+  top: 70%;
+}
+
+.port {
+  position: absolute;
+  right: 10px;
+  transform: translateY(-50%);
+  font-size: 11px;
+  color: var(--muted-foreground);
+  pointer-events: none;
+}
+
+.output {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-xs);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}

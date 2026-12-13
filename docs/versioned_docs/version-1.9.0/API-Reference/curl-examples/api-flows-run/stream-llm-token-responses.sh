@@ -1,9 +1,0 @@
-curl -X POST \
-  "$FLOW_SERVER_URL/v1/run/$FLOW_ID?stream=true" \
-  -H "accept: application/json" \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: $FLOW_API_KEY" \
-  -d '{
-    "message": "Tell me something interesting!",
-    "session_id": "chat-123"
-  }'

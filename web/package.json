@@ -1,0 +1,38 @@
+{
+  "name": "@hanzo/flow-web",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.24.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "spa build -root . -out dist -public public -title \"Hanzo Flow\"",
+    "dev": "spa dev -root . -out dist-dev -public public -port 3000 -api https://api.hanzo.ai",
+    "test": "node --experimental-strip-types --no-warnings --test 'src/**/*.test.ts'",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@crossmarkio/sdk": "^0.4.0",
+    "@hanzo/design": "0.5.45",
+    "@hanzo/font": "1.11.0",
+    "@hanzo/gui": "8.4.5",
+    "@hanzo/i18n": "0.6.1",
+    "@hanzo/iam": "0.21.44",
+    "@hanzo/ui": "8.36.0",
+    "@polkadot/util": "^14.0.0",
+    "@polkadot/util-crypto": "^14.0.0",
+    "@tonconnect/sdk": "^4.0.0",
+    "@xyflow/react": "12.12.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "sats-connect": "^4.2.1",
+    "viem": "^2.56.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.5.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "typescript": "7.0.2"
+  }
+}

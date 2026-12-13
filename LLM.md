@@ -1,80 +1,48 @@
-# LLM.md - Hanzo Flow
+# Hanzo Flow
 
-## Overview
-**Hanzo Flow** is a powerful platform for building and deploying AI-powered agents and workflows. It provides developers with both a visual authoring experience and built-in API and MCP servers.
+Two things live here, and only two:
 
-**Upstream**: Hanzo Flow (MIT). Internal package name `flow`; canonical env prefix `FLOW_*` (legacy `FLOW_*` retained only for backwards compatibility — do not introduce new `FLOW_*` references).
+- `web/` — the Flow canvas, a static single-page app. Built by `spa build`
+  (hanzoai/spa, a Go binary embedding esbuild; no Vite, no Node build tooling).
+  React 19, `@hanzo/gui` + `@hanzo/ui` + `@hanzo/design`, `@xyflow/react` for
+  the canvas, `@hanzo/iam` for sign-in. Published by `hanzo.yml`'s `site:` lane
+  as project `flow` (namespace hanzoai) and served at flow.hanzo.ai, where the
+  ingress sends `/v1` and `/.well-known` to cloud (hanzo-inc/universe
+  `infra/sites/sites.yaml`, entry `flow-hanzo-ai`).
+- `core/` — `github.com/hanzoai/flow/core`, the Go step scheduler (topological
+  order, approvals, durable/in-process modes). Imported by hanzoai/cloud
+  `apps/studio`. Tested by the `core` lane.
 
-## Tech Stack
-- **Backend**: Python (FastAPI, SQLModel, Alembic)
-- **Frontend**: TypeScript/React (Next.js)
-- **Package manager**: `uv` (Python), `pnpm` (Node.js)
+## Where the engine is
 
-## Build & Run
-```bash
-uv sync --all-extras       # Install Python deps
-make dev                   # Start dev server
-make test                  # Run tests
+Not here. A workflow runs in Hanzo Cloud `apps/flow` (`/v1/flow`): workflows
+are stored per org, only `hanzo.flow/v1` documents are accepted, runs execute
+in cloud's Go DAG executor, approvals bind to the workflow version. The Python
+backend (FastAPI, Langflow lineage), its builder UI, the `flowweb` front door,
+the Docker lane and the `flow` Deployment are deleted; do not bring any back.
+
+## Auth
+
+IAM client `hanzo-flow` (declared in universe `iam-provision.yaml`, `type: spa`,
+host flow.hanzo.ai, callback `/callback`, plus `http://localhost:3000/callback`
+for `pnpm dev`). The SDK does PKCE against api.hanzo.ai and exchanges tokens at
+this origin's `/v1/iam`, so no request leaves the origin. The org is the
+token's; the UI never sends one.
+
+## Graph document
+
+`{"schema":"hanzo.flow/v1","nodes":[{id,type,data}],"edges":[{source,target,branch?}]}`.
+Kinds and the `data` keys the engine reads: trigger(payload, defaults),
+set(assignments), branch(condition{left,operator,right} | expression),
+agent(prompt, system, model, temperature, max_tokens, response_format),
+mcp(tool, endpoint, args), http(url, method, headers, body),
+media(prompt, model, mode, size), wait(seconds), output(template | fields).
+Canvas layout rides in `data.position`. Limits 256 nodes / 1024 edges; an empty
+graph cannot run (400).
+
+## Run
+
 ```
-
-## Package Architecture (2026-11-25)
-
-Four Python packages in a uv workspace plus native SDKs (`sdk/README.md`):
-
-| Package | PyPI name | Dir | Purpose |
-|---------|-----------|-----|---------|
-| `flow` | `hanzo-flow-base` | `src/backend/base/flow/` | Main backend package (`0.9.6`) |
-| `flow` (root) | `hanzo-flow` | `src/backend/flow/` | Root package (`1.8.16`) |
-| `lfx` | `lfx` | `src/lfx/src/lfx/` | Lightweight executor, standalone CLI (`0.4.6`) |
-| `flow_sdk` | `hanzo-flow-sdk` | `src/sdk/src/flow_sdk/` | Python SDK for `/v1/flow/*` and direct backend (`0.1.7`) |
-
-Native SDKs & embedded `flow-core` DAG engines:
-- **Go**: `sdk/go` (`github.com/hanzoai/flow/sdk/go`, stdlib only) + `core/` (`flow-core`)
-- **Rust**: `sdk/rust` (`hanzo-flow-sdk`) + `core-rs/` (`flow-core`)
-- **C++20**: `sdk/cpp` (`hanzo::flow` — header-only `flow-core` DAG engine + `libcurl` REST client)
-
-### Internal package name: `flow`
-- All Python imports use `from flow.xxx` / `import flow.xxx`
-- Entry point: `hanzo-flow = "flow.launcher:main"` (root pyproject.toml)
-- Entry point: `flow-base = "flow.launcher:main"` (base pyproject.toml)
-- Hatch build target: `packages = ["flow"]` (base), `packages = ["src/backend/flow"]` (root)
-- The `flow` compat shim package has been removed (was at `src/backend/base/flow/`)
-- The `flow` package dir has been renamed to `flow`
-
-### PyPI package names (unchanged)
-- `flow` -- root package name in pyproject.toml
-- `flow-base` -- base package name in pyproject.toml
-- `lfx` -- executor package name
-
-### Environment variables (backwards compat)
-- `FLOW_*` env vars are kept for backwards compatibility (e.g. `FLOW_DATABASE_URL`, `FLOW_LOG_LEVEL`)
-- These are defined in `lfx/src/lfx/services/settings/base.py` via pydantic-settings
-
-### Key classes
-- `FlowApplication` -- Gunicorn application class (`flow.server`)
-- `FlowUvicornWorker` -- Uvicorn worker class (`flow.server`)
-
-## Key Files
-- `pyproject.toml` -- Root project config (PyPI name: flow)
-- `src/backend/base/pyproject.toml` -- Base package config (PyPI name: flow-base)
-- `src/backend/base/flow/launcher.py` -- Main entry point (was flow_launcher.py)
-- `src/backend/base/flow/__main__.py` -- CLI commands (typer app)
-- `src/backend/base/flow/main.py` -- FastAPI app factory
-- `src/backend/base/flow/alembic/` -- Database migrations
-- `Dockerfile` -- Production container
-- `Makefile` -- Build automation
-
-## API prefix: /v1, never /api or /v2
-The API hangs off the root at `/v1` (`src/backend/base/flow/api/router.py`). The
-upstream v2 surface is folded into it: `/v1/files` + `/v1/files/{id}` (user files),
-`/v1/mcp/servers`, `/v1/workflows`, `/v1/registration` — none collides with a v1
-path. The frontend's one base is `BASE_URL_API = "/v1/"` and `getURL(key, params)`
-has no version switch. In the image, `flowweb` (core/cmd/flowweb) serves the UI on
-:8080, proxies `/v1/`, `/health*`, `/docs`, `/openapi.json` and `/logs` to the
-backend on 127.0.0.1:7860, and answers anything under `/api` with 404 rather than
-the SPA shell.
-
-Gates: `core/cmd/flowweb/prefix_test.go` (runs in CI via hanzo.yml's `core` test)
-fails on a first-party `/api/` or `/v2/` path literal in src/, and
-`src/backend/tests/unit/api/test_route_prefix.py` fails on a mounted route under
-either.
+cd web && pnpm install && pnpm typecheck && pnpm test && pnpm build
+cd core && go vet ./... && go test ./...
+```

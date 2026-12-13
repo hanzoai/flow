@@ -1,0 +1,11 @@
+# pnpm settings for the standalone Hanzo Flow web app.
+overrides:
+  # The browser build renders react-native through the gui web-lite shim, never the native runtime.
+  react-native: npm:@hanzogui/react-native-web-lite@8.4.5
+
+packageExtensions:
+  # @hanzo/font ships next/font helpers; this app uses only its CSS, so next is not installed.
+  '@hanzo/font':
+    peerDependenciesMeta:
+      next:
+        optional: true

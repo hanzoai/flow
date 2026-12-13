@@ -1,4 +1,0 @@
-self-hosted-runner:
-  labels:
-    - flow-ai-arm64-40gb-ephemeral
-    - Flow-runner
